@@ -4,7 +4,7 @@
 
 ## الاستخدام
 
-1. ثبّت ملف **namaa-android-arm64-v8a.apk** من [الإصدارات](https://github.com/aalhitari-ops/akram/releases).
+1. ثبّت ملف **namaa-android-arm64-v8a.apk** من [تنزيل APK](https://raw.githubusercontent.com/aalhitari-ops/akram/android-downloads/namaa-android-arm64-v8a.apk).
 2. من **البيانات ← اختر ملف الماستر**، افتح مصنف Saudi_Retail_National_Master_Compact.xlsx من الجهاز. احذف نسخة التطبيق أو استبدلها من الشاشة نفسها.
 3. افتح **استكشف** لاختيار منطقة أو محافظة أو مركز أو مدينة أو حي. يمكنك إدخال إحداثيات أو تحديد نقطة على الخريطة بالضغط المطول.
 4. أضف أسماء المنافسين والعبارات بالعربية والإنجليزية. تعرض الدراسة عدد المطابقات لكل عبارة والفئة والمصدر. تعمل اللقطة المحلية تلقائيًا، ويتاح تحديث اختياري من Overpass.
