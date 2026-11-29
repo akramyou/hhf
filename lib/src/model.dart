@@ -43,27 +43,6 @@ double metres(LatLng a, LatLng b) =>
 String coordinate(LatLng p) =>
     '${p.latitude.toStringAsFixed(5)}, ${p.longitude.toStringAsFixed(5)}';
 
-class Area {
-  const Area(
-    this.region,
-    this.name,
-    this.level, {
-    this.code = '',
-    this.parent = '',
-    this.population,
-    this.housing,
-    this.households,
-    this.year,
-    this.housingYear,
-    this.housingLabel = 'المساكن',
-    this.point,
-    this.reference = '',
-  });
-  final String region, name, level, code, parent, housingLabel, reference;
-  final int? population, housing, households, year, housingYear;
-  final LatLng? point;
-}
-
 class District {
   District(Map<String, dynamic> row)
     : code = id(row['HARA_ID']),
@@ -88,65 +67,6 @@ class District {
       objectId;
   final String? center, city;
   final int? population;
-}
-
-enum PlaceKind {
-  competitor('منافس'),
-  branch('فرع النخبة'),
-  generator('مولّد زيارات'),
-  parking('موقف');
-
-  const PlaceKind(this.label);
-  final String label;
-}
-
-class Place {
-  const Place({
-    required this.key,
-    required this.name,
-    required this.point,
-    required this.kind,
-    required this.source,
-    this.aliases = const [],
-    this.searchTags = const [],
-    this.reference = '',
-    this.detail = '',
-  });
-  final String key, name, source, reference, detail;
-  final LatLng point;
-  final PlaceKind kind;
-  final List<String> aliases, searchTags;
-  Iterable<String> get normalizedIdentity => [
-    name,
-    ...aliases,
-  ].map((n) => norm(westernDigits(n))).where((v) => v.isNotEmpty);
-
-  Iterable<String> get normalizedNames sync* {
-    final names = {
-      ...normalizedIdentity,
-      ...searchTags.map(norm).where((v) => v.isNotEmpty),
-    };
-    yield* names;
-    for (final group in _retailAliases) {
-      if (group.any((v) => names.any((n) => ' $n '.contains(' $v ')))) {
-        yield* group;
-      }
-    }
-  }
-
-  static final _retailAliases = [
-    ['بنده', 'بندا', 'panda', 'hyperpanda'],
-    ['العثيم', 'othaim', 'al othaim', 'alothaim'],
-    ['التميمي', 'tamimi', 'tamimi markets'],
-    ['كارفور', 'carrefour'],
-    ['الدانوب', 'danube'],
-    ['بن داود', 'bindawood', 'bin dawood'],
-    ['لولو', 'lulu', 'lulu hypermarket'],
-    ['الدكان', 'dukan', 'dukkan'],
-    ['سوبر ماركت', 'سوبرماركت', 'supermarket'],
-  ].map((g) => g.map(norm).toList()).toList();
-  bool matches(String term) =>
-      normalizedNames.any((n) => ' $n '.contains(' $term '));
 }
 
 class Box {
@@ -259,23 +179,6 @@ class Shape {
   );
 }
 
-class Scope {
-  const Scope({
-    required this.name,
-    this.area,
-    this.district,
-    this.districts = const [],
-    this.point,
-    this.radius = 1500,
-  });
-  final String name;
-  final Area? area;
-  final District? district;
-  final List<District> districts;
-  final LatLng? point;
-  final double radius;
-}
-
 const regionNames = <int, String>{
   1: 'الرياض',
   2: 'مكة المكرمة',
@@ -291,37 +194,3 @@ const regionNames = <int, String>{
   12: 'الباحة',
   13: 'الجوف',
 };
-
-class Survey {
-  const Survey({
-    this.access,
-    this.parking,
-    this.visibility,
-    this.evening,
-    this.rent,
-    this.margin,
-    this.fixed,
-    this.note = '',
-  });
-  final int? access, parking, visibility, evening;
-  final double? rent, margin, fixed;
-  final String note;
-  double? get fieldScore {
-    final grades = [
-      access,
-      parking,
-      visibility,
-      evening,
-    ].whereType<int>().toList();
-    return grades.isEmpty
-        ? null
-        : grades.reduce((a, b) => a + b) / grades.length * 20;
-  }
-
-  double? get breakEven =>
-      rent != null && fixed != null && margin != null && margin! > 0
-      ? (rent! + fixed!) / (margin! / 100)
-      : null;
-  int get documented =>
-      [access, parking, visibility, evening].whereType<int>().length;
-}

@@ -1,175 +1,182 @@
-import 'dart:convert';
-import 'dart:io';
-
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:http/http.dart' as http;
 import 'package:latlong2/latlong.dart';
-import 'package:namaa/src/analysis.dart';
+import 'package:namaa/competitors/matching.dart';
+import 'package:namaa/competitors/scan.dart';
+import 'package:namaa/competitors/sources.dart';
+import 'package:namaa/competitors/venue.dart';
 import 'package:namaa/src/model.dart';
-import 'package:namaa/src/services.dart';
-import 'package:namaa/src/workbook.dart';
+
+const origin = LatLng(24.75, 46.58);
+
+Listing place(
+  String id,
+  Provider source,
+  String name,
+  LatLng p, {
+  String phone = '',
+}) => Listing(
+  id: id,
+  provider: source,
+  name: name,
+  point: p,
+  category: 'supermarket',
+  fields: {
+    if (phone.isNotEmpty) 'phone': [phone],
+  },
+);
+
+class SampleSources extends DataSource {
+  SampleSources()
+    : super(client: MockClient((_) async => http.Response('unused', 500)));
+  final hosts = <int>[];
+  @override
+  Future<Index> snapshot() async => Index('primary', [
+    place('node/1', Provider.osmSnapshot, 'العثيم', origin),
+  ]);
+
+  @override
+  Future<Secondary> complete(
+    Box bounds,
+    void Function(int, int) progress,
+    bool Function() cancelled,
+  ) async => Secondary(
+    [
+      place(
+        'o2',
+        Provider.overture,
+        'التميمي',
+        const LatLng(24.751, 46.58),
+        phone: '0110000000',
+      ),
+    ],
+    'secondary',
+    1,
+    0,
+  );
+
+  @override
+  Future<TileResult> scanTile(Box tile, int server) async {
+    hosts.add(server);
+    if (server == 0) throw const SourceFailure('timeout');
+    return TileResult(
+      [
+        place('node/3', Provider.osmLive, 'بنده', const LatLng(24.751, 46.579)),
+        place(
+          'node/4',
+          Provider.osmLive,
+          'خارج الحدود',
+          const LatLng(24.8, 46.58),
+        ),
+      ],
+      'live',
+      false,
+    );
+  }
+}
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  test(
-    'all distinct phrases retained with common Arabic spelling normalized',
-    () {
-      expect(termsFrom(' بَنْدَه، Panda; البقالة\nالبقاله, العثيم '), [
-        'بَنْدَه',
-        'Panda',
-        'البقالة',
-        'العثيم',
-      ]);
-    },
-  );
+  test('separator and Unicode canonicalization keeps distinct terms', () {
+    expect(
+      SearchTerm.parse('سوبر ماركت، سوبر-ماركت | الْعُثَيْم؛ بنده\nعروض ١٢')
+          .map((t) => t.key),
+      ['سوبرماركت', 'العثيم', 'بنده', 'عروض12'],
+    );
+    expect(SearchTerm('سوبر ماركت').find(['سوبرماركت']), MatchLevel.exact);
+    expect(SearchTerm('عروض ١٢').find(['عروض12']), MatchLevel.exact);
+  });
 
-  test('official polygon excludes holes and repeated closing vertex works', () {
-    final shape = Shape.geoJson({
+  test('brand aliases and bounded Arabic and Latin typo matching', () {
+    expect(SearchTerm('بنده').find(['Panda Market']), MatchLevel.alias);
+    expect(SearchTerm('العثي').find(['أسواق العثيم الرياض']), MatchLevel.typo);
+    expect(SearchTerm('markte').find(['MARKET']), MatchLevel.typo);
+    expect(SearchTerm('العذن').find(['العثيم']), isNull);
+    expect(SearchTerm('كا').find(['كارفور']), isNull);
+  });
+
+  test('polygon applies holes and serializes cleanly', () {
+    final shapes = Shape.geoJson({
       'type': 'Polygon',
       'coordinates': [
         [
-          [0, 0],
-          [3, 0],
-          [3, 3],
-          [0, 3],
-          [0, 0],
+          [46.4, 24.5],
+          [46.8, 24.5],
+          [46.8, 24.9],
+          [46.4, 24.9],
+          [46.4, 24.5],
         ],
         [
-          [1, 1],
-          [2, 1],
-          [2, 2],
-          [1, 2],
-          [1, 1],
+          [46.56, 24.71],
+          [46.60, 24.71],
+          [46.60, 24.79],
+          [46.56, 24.79],
+          [46.56, 24.71],
         ],
       ],
-    }).single;
-    expect(shape.contains(const LatLng(.5, .5)), isTrue);
-    expect(shape.contains(const LatLng(1.5, 1.5)), isFalse);
-    expect(shape.contains(const LatLng(5, 5)), isFalse);
-  });
-
-  test('source merging preserves separate branches and links one mapped competitor', () {
-    Place place(
-      String key,
-      String brand,
-      LatLng point, [
-      PlaceKind kind = PlaceKind.competitor,
-    ]) => Place(
-      key: key,
-      name: brand,
-      point: point,
-      kind: kind,
-      source: key.startsWith('osm') ? 'OpenStreetMap' : 'الماستر الوطني',
+    });
+    final scope = ScanScope.fromJson(
+      ScanScope(title: 'حي', parts: shapes, hara: '44').toJson(),
     );
-    const a = LatLng(24.75, 46.58);
-    final output = StudyEngine.mergePlaces(
-      [
-        place('b1', 'بنده', a),
-        place('b2', 'بنده', const LatLng(24.751, 46.58)),
-      ],
-      [place('osm:node/1', 'بنده', a)],
-    );
-    expect(output, hasLength(2));
-    expect(output.first.source, contains('OpenStreetMap'));
-    expect(output.last.key, 'b2');
-  });
-
-  test('coordinate report matches every keyword and excludes points outside radius', () async {
-    final geo = GeoServices(
-      client: MockClient((request) async {
-        if (request.url.path.contains('/10/query')) {
-          return http.Response(jsonEncode({'features': []}), 200);
-        }
-        return http.Response('denied', 503);
-      }),
-    );
-    const point = LatLng(24.75, 46.58);
-    final book = Workbook(
-      places: const [
-        Place(
-          key: 'b1',
-          name: 'أسواق بنده',
-          point: point,
-          source: 'الماستر',
-          kind: PlaceKind.competitor,
-        ),
-        Place(
-          key: 'b2',
-          name: 'مخبز الحطب',
-          point: LatLng(24.751, 46.58),
-          source: 'الماستر',
-          kind: PlaceKind.competitor,
-        ),
-        Place(
-          key: 'b3',
-          name: 'العثيم',
-          point: LatLng(25, 46.58),
-          source: 'الماستر',
-          kind: PlaceKind.competitor,
-        ),
-      ],
-      records: 3,
-    );
-    final study = await StudyEngine(geo).run(
-      const Scope(name: 'test', point: point, radius: 500),
-      book,
-      ['أسواق بنده', 'مخبز الحطب', 'العثيم'],
-      const Weights(),
-      live: false,
-      travel: false,
-      drive: false,
-      progress: (_) {},
-    );
-    expect(study.terms['أسواق بنده'], greaterThanOrEqualTo(1));
-    expect(study.terms['مخبز الحطب'], greaterThanOrEqualTo(1));
-    expect(study.places.any((p) => p.key == 'b3'), isFalse);
-    expect(study.terms.keys, hasLength(3));
-    expect(study.inRing(PlaceKind.competitor, 0, 500), greaterThanOrEqualTo(2));
+    expect(scope.contains(origin), isFalse);
+    expect(scope.contains(const LatLng(24.8, 46.62)), isTrue);
+    expect(scope.contains(const LatLng(25, 46.62)), isFalse);
   });
 
   test(
-    'bundled OSM database contains dated Saudi retail and anchor points',
-    () async {
-      final data = await rootBundle.load('assets/osm/saudi-pois.json.gz');
-      final result = GeoServices.decodeBaseline(
-        data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes),
-      );
-      expect(result.stamp, isNotEmpty);
+    'deduplication keeps adjacent branches and merges unique source evidence',
+    () {
+      final rows = mergeListings([
+        place('node/1', Provider.osmSnapshot, 'أسواق العثيم', origin),
+        place('node/1', Provider.osmLive, 'أسواق العثيم', origin),
+        place(
+          'node/2',
+          Provider.osmLive,
+          'أسواق العثيم',
+          const LatLng(24.751, 46.58),
+        ),
+        place(
+          'o1',
+          Provider.overture,
+          'أسواق العثيم',
+          const LatLng(24.75004, 46.58),
+          phone: '0110000000',
+        ),
+      ]);
+      expect(rows, hasLength(2));
+      expect(rows.singleWhere((v) => v.providers.length == 2).values('phone'), [
+        '0110000000',
+      ]);
       expect(
-        result.places.where((p) => p.kind == PlaceKind.competitor).length,
-        greaterThan(1000),
-      );
-      expect(
-        result.places.where((p) => p.kind == PlaceKind.generator).length,
-        greaterThan(1000),
+        rows.expand((v) => v.providers),
+        isNot(contains(Provider.osmSnapshot)),
       );
     },
   );
 
-  final workbook = Platform.environment['NAMAA_TEST_WORKBOOK'];
-  test('private attachment parses by header and separates HARA IDs and store coordinates', () {
-    final result = Workbook.read(File(workbook!).readAsBytesSync());
-    final rawRows = count(result.report['صفوف الفروع والمنافسين'])!;
-    final duplicates = count(result.report['صفوف تكررت معرّفاتها'])!;
-    expect(rawRows - duplicates, result.records);
-    expect(result.records - result.missingCoordinates, result.places.length);
-    expect(result.records, greaterThan(0));
-    expect(
-      result.areas.where((a) => a.code.startsWith('DS_REG_')),
-      hasLength(13),
-    );
-    expect(
-      result.hara.values.any(
-        (entry) => entry.population != null && entry.housing != null,
+  test('secondary discovery and mirror retry add real results, retaining keyword audit on reload', () async {
+    final data = SampleSources();
+    final result = await ScanEngine(data).scan(
+      ScanScope(
+        title: 'نطاق',
+        parts: [Shape.circle(origin, 500)],
+        point: origin,
+        radius: 500,
       ),
-      isTrue,
+      SearchTerm.parse('العثي، بنده، التميمي، السدحان'),
+      Sector.foodRetail,
+      live: true,
+      progress: (_, _, _) {},
+      cancelled: () => false,
     );
-    expect(result.places.any((p) => p.kind == PlaceKind.branch), isTrue);
-    expect(result.market, isNotEmpty);
-    // ignore: avoid_print
-    print('Verified attachment: ${result.report}');
-  }, skip: workbook == null ? 'Optional local workbook fixture' : false);
+    expect(data.hosts, [0, 1]);
+    expect(result.coverage.rescued, 1);
+    expect(result.coverage.additional, 1);
+    expect(result.venues, hasLength(3));
+    final decoded = Result.fromJson(result.toJson());
+    expect(decoded.audit.map((a) => a.total), [1, 1, 1, 0]);
+    expect(decoded.audit.first.typo, 1);
+  });
 }
