@@ -33,7 +33,8 @@ Future<void> main() async {
 }
 
 class Namaa extends StatelessWidget {
-  const Namaa({super.key});
+  const Namaa({super.key, this.storage = const LocalStorage()});
+  final LocalStorage storage;
   @override
   Widget build(BuildContext context) => MaterialApp(
     title: 'نماء',
@@ -42,18 +43,19 @@ class Namaa extends StatelessWidget {
     locale: const Locale('ar', 'SA'),
     supportedLocales: const [Locale('ar', 'SA')],
     localizationsDelegates: GlobalMaterialLocalizations.delegates,
-    home: const Workspace(),
+    home: Workspace(storage: storage),
   );
 }
 
 class Workspace extends StatefulWidget {
-  const Workspace({super.key});
+  const Workspace({super.key, required this.storage});
+  final LocalStorage storage;
   @override
   State<Workspace> createState() => _WorkspaceState();
 }
 
 class _WorkspaceState extends State<Workspace> {
-  final storage = LocalStorage();
+  LocalStorage get storage => widget.storage;
   final geo = GeoServices();
   Workbook book = const Workbook();
   List<Map<String, dynamic>> saved = [];

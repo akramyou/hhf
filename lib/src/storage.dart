@@ -7,6 +7,7 @@ import 'package:path_provider/path_provider.dart';
 import 'workbook.dart';
 
 class LocalStorage {
+  const LocalStorage();
   Future<File> _file(String name) async =>
       File('${(await getApplicationDocumentsDirectory()).path}/$name');
   Future<Workbook> workbook() async {

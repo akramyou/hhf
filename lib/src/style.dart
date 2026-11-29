@@ -174,11 +174,13 @@ class BrandHero extends StatelessWidget {
               children: [
                 Icon(Icons.my_location_rounded, color: amber, size: 18),
                 SizedBox(width: 7),
-                Text(
-                  'دراسات التوسع في السعودية',
-                  style: TextStyle(
-                    color: Color(0xffc9e5d8),
-                    fontWeight: FontWeight.w700,
+                Flexible(
+                  child: Text(
+                    'دراسات التوسع في السعودية',
+                    style: TextStyle(
+                      color: Color(0xffc9e5d8),
+                      fontWeight: FontWeight.w700,
+                    ),
                   ),
                 ),
               ],
