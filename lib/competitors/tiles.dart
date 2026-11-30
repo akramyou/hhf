@@ -234,7 +234,7 @@ class OvertureTiles {
             math.pi * (1 - 2 * (y + zigZag(geom[2]) / extent) / dimension);
         final lat =
             math.atan((math.exp(merc) - math.exp(-merc)) / 2) * 180 / math.pi;
-        final listing = _listing(fields, LatLng(lat, lon));
+        final listing = listingFromProperties(fields, LatLng(lat, lon));
         if (listing != null) result.add(listing);
       }
     }
@@ -255,7 +255,7 @@ class OvertureTiles {
     };
   }
 
-  static Listing? _listing(Map<String, Object?> f, LatLng p) {
+  static Listing? listingFromProperties(Map<String, Object?> f, LatLng p) {
     Object? parsed(String key) {
       final raw = f[key];
       if (raw is! String) return raw;
@@ -280,13 +280,24 @@ class OvertureTiles {
     final oid = value(f['id']);
     if (oid.isEmpty || name.isEmpty || !inSaudi(p)) return null;
     final t = parsed('taxonomy'), taxonomy = t is Map ? t : const {};
-    final category = value(taxonomy['primary'] ?? f['basic_category']);
-    final retail =
-        (taxonomy['hierarchy'] as List?)?.contains('shopping') ?? false;
+    final basic = value(f['basic_category']);
+    final category = label(taxonomy['primary']) ?? basic;
+    final hierarchy =
+        (taxonomy['hierarchy'] as List?)?.whereType<String>().toSet() ??
+        <String>{};
+    final retail = hierarchy.contains('shopping') || basic.endsWith('_store');
     final relevant =
         retail ||
         Sector.classify(category) != Sector.other ||
-        ((taxonomy['hierarchy'] as List?)?.contains('food_and_drink') ?? false);
+        hierarchy.intersection({
+          'food_and_drink',
+          'service',
+          'services',
+          'business_and_professional_services',
+        }).isNotEmpty ||
+        RegExp(
+          r'office|shop|service|business|clinic|hospital|dentist|hotel|gas_station|bank|finance|gym|commercial|eatery|barber|tailor|pharmacy|restaurant|caf(e|é)|beauty|lounge|salon|fuel',
+        ).hasMatch('$basic $category');
     if (!relevant) return null;
     final brand = parsed('brand'), bn = brand is Map ? brand['names'] : null;
     final brandName = bn is Map ? value(bn['primary']) : '';
@@ -303,9 +314,9 @@ class OvertureTiles {
                   item['postcode'],
                 ].map(value).where((x) => x.isNotEmpty).join('، '),
           ],
-          'phone': strings(parsed('phones')).toList(),
           'website': strings(parsed('websites')).toList(),
           'email': strings(parsed('emails')).toList(),
+          'basic_category': [if (basic.isNotEmpty) basic],
           'social': strings(parsed('socials')).toList(),
           'confidence': [
             if (f['confidence'] is num)
@@ -327,7 +338,9 @@ class OvertureTiles {
       category: retail ? 'retail:$category' : category,
       aliases: aliases,
       fields: fieldMap,
-      source: sources is List
+      source: f['contributors'] is List
+          ? ((f['contributors'] as List).whereType<String>().join(', '))
+          : sources is List
           ? sources
                 .whereType<Map>()
                 .where((s) => value(s['property']).isEmpty)

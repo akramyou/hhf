@@ -7,7 +7,10 @@ import 'package:latlong2/latlong.dart';
 import '../src/model.dart';
 import 'matching.dart';
 import 'sources.dart';
+import 'tiles.dart';
 import 'venue.dart';
+
+part 'scan_job.dart';
 
 class ScanScope {
   ScanScope({
@@ -68,6 +71,8 @@ class Coverage {
     this.additional = 0,
     this.overtureGood = 0,
     this.overtureFailed = 0,
+    this.notTried = 0,
+    this.batches = const [],
     this.messages = const [],
     this.liveRequested = true,
   });
@@ -78,9 +83,11 @@ class Coverage {
       second,
       additional,
       overtureGood,
-      overtureFailed;
+      overtureFailed,
+      notTried;
   final String liveStamp, firstStamp, secondStamp;
   final List<String> messages;
+  final List<BatchCoverage> batches;
   final bool liveRequested;
   Map<String, dynamic> toJson() => {
     'good': good,
@@ -94,6 +101,8 @@ class Coverage {
     'additional': additional,
     'overtureGood': overtureGood,
     'overtureFailed': overtureFailed,
+    'notTried': notTried,
+    'batches': batches.map((batch) => batch.toJson()).toList(),
     'messages': messages,
     'requested': liveRequested,
   };
@@ -109,6 +118,13 @@ class Coverage {
     additional: j['additional'] as int,
     overtureGood: (j['overtureGood'] as int?) ?? 0,
     overtureFailed: (j['overtureFailed'] as int?) ?? 0,
+    notTried: (j['notTried'] as int?) ?? 0,
+    batches:
+        (j['batches'] as List?)
+            ?.cast<Map<String, dynamic>>()
+            .map(BatchCoverage.fromJson)
+            .toList() ??
+        const [],
     messages: (j['messages'] as List).cast<String>(),
     liveRequested: j['requested'] as bool,
   );
@@ -130,6 +146,7 @@ class Result {
     required this.venues,
     required this.coverage,
     required this.matches,
+    this.fuzzy = true,
   });
   final ScanScope scope;
   final DateTime time;
@@ -137,7 +154,19 @@ class Result {
   final Set<Sector> sectors;
   final List<Venue> venues;
   final Coverage coverage;
+  final bool fuzzy;
   final Map<String, Map<String, MatchLevel>> matches;
+  Result without(Venue venue) => Result(
+    scope: scope,
+    time: time,
+    terms: terms,
+    sectors: sectors,
+    venues: venues.where((item) => item.id != venue.id).toList(),
+    coverage: coverage,
+    fuzzy: fuzzy,
+    matches: {...matches}..remove(venue.id),
+  );
+
   List<TermAudit> get audit => terms.map((t) {
     final levels = matches.values
         .map((m) => m[t.key])
@@ -156,6 +185,7 @@ class Result {
     'terms': terms.map((t) => t.original).toList(),
     'sectors': sectors.map((s) => s.name).toList(),
     'coverage': coverage.toJson(),
+    'fuzzy': fuzzy,
     'venues': venues
         .map((v) => v.evidence.map((e) => e.toJson()).toList())
         .toList(),
@@ -186,17 +216,19 @@ class Result {
       coverage: Coverage.fromJson(
         (j['coverage'] as Map).cast<String, dynamic>(),
       ),
-      matches: markMatches(venues, terms),
+      fuzzy: j['fuzzy'] as bool? ?? true,
+      matches: markMatches(venues, terms, fuzzy: j['fuzzy'] as bool? ?? true),
     );
   }
 }
 
 Map<String, Map<String, MatchLevel>> markMatches(
   List<Venue> venues,
-  List<SearchTerm> terms,
-) => {
+  List<SearchTerm> terms, {
+  bool fuzzy = true,
+}) => {
   for (final v in venues)
-    v.id: {for (final t in terms) t.key: ?t.find(v.labels)},
+    v.id: {for (final t in terms) t.key: ?t.find(v.labels, fuzzy: fuzzy)},
 };
 
 class ScanEngine {
@@ -210,129 +242,168 @@ class ScanEngine {
     required bool live,
     required void Function(String, int, int) progress,
     required bool Function() cancelled,
+  }) => resume(
+    ScanJob(scope, terms, sectors, {
+      Provider.osmSnapshot,
+      Provider.overture,
+      if (live) Provider.osmLive,
+    }),
+    progress: progress,
+    cancelled: cancelled,
+  );
+
+  Future<Result> resume(
+    ScanJob job, {
+    required void Function(String, int, int) progress,
+    required bool Function() cancelled,
+    Future<void> Function(ScanJob)? checkpoint,
   }) async {
+    final scope = job.scope;
     final warnings = <String>[];
-    final first = <Listing>[];
-    final second = <Listing>[];
-    var stamp1 = '', stamp2 = '', liveStamp = '';
-    var good = 0, rescued = 0, failed = 0, overtureGood = 0, overtureFailed = 0;
-    final gaps = <Box>[];
-    progress('المرحلة الأولى · قراءة اللقطة وفئات الأنشطة', 0, 0);
-    try {
-      final index = await data.snapshot();
-      stamp1 = index.stamp;
-      first.addAll(index.rows.where((v) => scope.contains(v.point)));
-    } catch (_) {
-      warnings.add('تعذر فتح لقطة OpenStreetMap.');
-    }
-    if (live) {
-      final tiles = plan(scope.bounds);
-      if (tiles.isEmpty) {
-        warnings.add(
-          'النطاق كبير على الاستعلام المباشر. يبقى فهرس OpenStreetMap المحلي متاحًا.',
-        );
+    if (job.batches.isEmpty) {
+      if (job.providers.contains(Provider.osmSnapshot)) {
+        job.batches.add(ScanBatch(Provider.osmSnapshot, 'local', []));
       }
-      for (var i = 0; i < tiles.length && !cancelled(); i++) {
-        progress(
-          'المرحلة الأولى · الاتصال بمصدر المسح المباشر',
-          i,
-          tiles.length,
-        );
-        try {
-          final tile = await data.scanTile(tiles[i], 0);
-          first.addAll(tile.rows.where((v) => scope.contains(v.point)));
-          if (tile.stamp.isNotEmpty) liveStamp = tile.stamp;
-          if (tile.capped) {
-            gaps.addAll(tiles[i].quadrants);
-          } else {
-            good++;
-          }
-        } catch (e) {
-          gaps.add(tiles[i]);
-          if (gaps.length == 2 && good == 0) {
-            gaps.addAll(tiles.skip(i + 1));
-            warnings.add(
-              'لم يُجب المصدر المباشر في أول محاولتين. انتقل المسح إلى طبقة الاستكمال.',
-            );
-            break;
-          }
+      if (job.providers.contains(Provider.osmLive)) {
+        final planned = plan(scope.bounds);
+        if (planned.isEmpty) {
+          warnings.add('نطاق Overpass يتجاوز المساحة المسموحة في مسح واحد.');
         }
-        if (i < tiles.length - 1 && !cancelled()) {
-          await Future<void>.delayed(const Duration(milliseconds: 400));
-        }
+        job.batches.addAll(planned.map((box) => _osm(box, 0)));
       }
     }
-    if (cancelled()) throw const ScanCancelled();
-    progress('المرحلة الثانية · البحث في Overture عن منشآت لم تظهر', 0, 0);
-    try {
-      final index = await data.complete(
-        scope.bounds,
-        (i, total) =>
-            progress('المرحلة الثانية · تنزيل أجزاء Overture', i, total),
-        cancelled,
-      );
-      stamp2 = index.stamp;
-      overtureGood = index.good;
-      overtureFailed = index.failed;
-      second.addAll(index.rows.where((v) => scope.contains(v.point)));
-      if (index.tooWide) {
-        warnings.add(
-          'نطاق Overture واسع على المسح الواحد. اختر نطاقًا أصغر لإكمال هذا المصدر.',
-        );
-      }
-      if (index.failed > 0) {
-        warnings.add(
-          'لم تُجب ${index.failed} من مربعات Overture. أُبقيت النتائج التي وصلت.',
-        );
-      }
-    } catch (_) {
-      warnings.add(
-        'تعذر الوصول إلى Overture. بقيت سجلات OpenStreetMap المتاحة.',
-      );
-    }
-    const maxRetries = 12;
-    for (var i = 0; i < gaps.length && i < maxRetries && !cancelled(); i++) {
-      progress(
-        'المرحلة الثانية · إعادة تغطية المناطق المتعثرة',
-        i,
-        math.min(gaps.length, maxRetries),
-      );
+    await checkpoint?.call(job);
+    if (job.providers.contains(Provider.overture) &&
+        !job.overturePlanned &&
+        !cancelled()) {
+      progress('تحديد مربعات Overture', job.complete, job.planned);
+      List<(int, int, int)>? tiles;
       try {
-        final tile = await data.scanTile(gaps[i], 1);
-        first.addAll(tile.rows.where((v) => scope.contains(v.point)));
-        if (tile.stamp.isNotEmpty) liveStamp = tile.stamp;
-        if (tile.capped) {
-          failed++;
-        } else {
-          rescued++;
+        tiles = await data.overturePlan(scope.bounds);
+      } catch (_) {
+        warnings.add('تعذر إعداد مربعات Overture. المحاولة محفوظة للاستئناف.');
+      }
+      if (tiles != null) {
+        if (tiles.isEmpty) {
+          warnings.add('نطاق Overture يتجاوز المساحة المسموحة في مسح واحد.');
+        }
+        job.batches.addAll(
+          tiles.map(
+            (t) => ScanBatch(Provider.overture, '${t.$1}/${t.$2}/${t.$3}', [
+              t.$1,
+              t.$2,
+              t.$3,
+            ]),
+          ),
+        );
+        job.overturePlanned = true;
+        await checkpoint?.call(job);
+      }
+    }
+    if (job.providers.contains(Provider.osmLive) &&
+        !job.batches.any((b) => b.provider == Provider.osmLive) &&
+        warnings.every((w) => !w.contains('نطاق Overpass'))) {
+      warnings.add('نطاق Overpass يتجاوز المساحة المسموحة في مسح واحد.');
+    }
+
+    final offline = <Provider>{};
+    var osmErrors = 0, overtureErrors = 0;
+    for (var i = 0; i < job.batches.length && !cancelled(); i++) {
+      final batch = job.batches[i];
+      if (batch.state == BatchState.complete ||
+          batch.state == BatchState.split ||
+          offline.contains(batch.provider)) {
+        continue;
+      }
+      progress('مسح ${batch.provider.label}', job.complete, job.planned);
+      try {
+        switch (batch.provider) {
+          case Provider.osmSnapshot:
+            final index = await data.snapshot();
+            _saveRows(batch, index.rows, scope, index.stamp);
+          case Provider.overture:
+            final [z, x, y] = batch.coordinates;
+            final rows = await data.overtureTile(
+              z.toInt(),
+              x.toInt(),
+              y.toInt(),
+            );
+            _saveRows(batch, rows, scope, overtureRelease);
+            overtureErrors = 0;
+          case Provider.osmLive:
+            final first = await _live(batch);
+            _saveRows(batch, first.rows, scope, first.stamp);
+            osmErrors = 0;
+            if (first.capped) {
+              if (batch.depth < 4 && job.batches.length < 300) {
+                batch.state = BatchState.split;
+                job.batches.addAll(
+                  batch.box.quadrants.map((box) => _osm(box, batch.depth + 1)),
+                );
+              } else {
+                batch.state = BatchState.failed;
+              }
+            }
+            if (!cancelled()) {
+              await Future<void>.delayed(const Duration(milliseconds: 350));
+            }
         }
       } catch (_) {
-        failed++;
-        if (failed == 2 && rescued == 0) {
-          failed += math.min(gaps.length, maxRetries) - i - 1;
-          break;
+        batch.state = BatchState.failed;
+        if ((batch.provider == Provider.osmLive && ++osmErrors >= 2) ||
+            (batch.provider == Provider.overture && ++overtureErrors >= 2)) {
+          offline.add(batch.provider);
         }
       }
-      if (i < gaps.length - 1 && !cancelled()) {
-        await Future<void>.delayed(const Duration(milliseconds: 400));
+      await checkpoint?.call(job);
+    }
+    if (job.incomplete) {
+      warnings.add('الدراسة جزئية. يمكنك إعادة المربعات الناقصة من السجل.');
+    }
+    progress('دمج المصادر وتطبيق فلاتر النتائج', job.complete, job.planned);
+    final first = <Listing>[], second = <Listing>[];
+    var stamp1 = '', stamp2 = '', liveStamp = '';
+    var good = 0, rescued = 0, failed = 0, overtureGood = 0, overtureFailed = 0;
+    for (final b in job.batches) {
+      switch (b.provider) {
+        case Provider.osmSnapshot:
+          first.addAll(b.rows);
+          stamp1 = b.stamp;
+        case Provider.osmLive:
+          first.addAll(b.rows);
+          if (b.stamp.isNotEmpty) liveStamp = b.stamp;
+          if (b.state == BatchState.complete) {
+            if (b.rescued) {
+              rescued++;
+            } else {
+              good++;
+            }
+          } else if (b.state == BatchState.failed) {
+            failed++;
+          }
+        case Provider.overture:
+          second.addAll(b.rows);
+          if (b.stamp.isNotEmpty) stamp2 = b.stamp;
+          if (b.state == BatchState.complete) overtureGood++;
+          if (b.state == BatchState.failed) overtureFailed++;
       }
     }
-    failed += math.max(0, gaps.length - maxRetries);
-    if (failed > 0) {
-      warnings.add(
-        'بعض مساحات المسح الحي بقيت جزئية أو من دون استجابة. استُخدمت السجلات المتوفرة من المصدرين.',
-      );
-    }
-    if (cancelled()) throw const ScanCancelled();
-    progress('دمج السجلات · تطبيق البحث الإملائي والتصنيف', 0, 0);
-    final output = await compute(_consolidate, (first, second, terms, sectors));
+    final output = await compute(_consolidate, (
+      first,
+      second,
+      job.terms,
+      job.sectors,
+      job.excluded,
+      job.preferences,
+    ));
     return Result(
       scope: scope,
-      time: DateTime.now(),
-      terms: terms,
-      sectors: sectors,
+      time: job.time,
+      terms: job.terms,
+      sectors: job.sectors,
       venues: output.$1,
       matches: output.$2,
+      fuzzy: job.preferences.fuzzy,
       coverage: Coverage(
         good: good,
         rescued: rescued,
@@ -345,10 +416,48 @@ class ScanEngine {
         additional: output.$5,
         overtureGood: overtureGood,
         overtureFailed: overtureFailed,
+        notTried: job.notTried,
+        batches: [
+          for (final batch in job.batches)
+            if (batch.state != BatchState.split)
+              BatchCoverage(batch.provider, batch.state, batch.bounds),
+        ],
         messages: warnings,
-        liveRequested: live,
+        liveRequested: job.providers.contains(Provider.osmLive),
       ),
     );
+  }
+
+  Future<TileResult> _live(ScanBatch batch) async {
+    try {
+      return await data.scanTile(batch.box, 0);
+    } catch (_) {
+      final tile = await data.scanTile(batch.box, 1);
+      batch.rescued = true;
+      return tile;
+    }
+  }
+
+  static ScanBatch _osm(Box box, int depth) => ScanBatch(
+    Provider.osmLive,
+    box.query,
+    [box.s, box.w, box.n, box.e],
+    depth: depth,
+  );
+
+  static void _saveRows(
+    ScanBatch batch,
+    List<Listing> records,
+    ScanScope scope,
+    String stamp,
+  ) {
+    final retained = {for (final row in batch.rows) row.key: row};
+    for (final row in records) {
+      if (scope.contains(row.point)) retained[row.key] = row;
+    }
+    batch.rows = retained.values.toList();
+    batch.state = BatchState.complete;
+    batch.stamp = stamp;
   }
 
   static List<Box> plan(Box bounds) {
@@ -370,16 +479,32 @@ class ScanEngine {
 
   static (List<Venue>, Map<String, Map<String, MatchLevel>>, int, int, int)
   _consolidate(
-    (List<Listing>, List<Listing>, List<SearchTerm>, Set<Sector>) input,
+    (
+      List<Listing>,
+      List<Listing>,
+      List<SearchTerm>,
+      Set<Sector>,
+      Set<String>,
+      ScanPreferences,
+    )
+    input,
   ) {
-    final (first, second, terms, sectors) = input;
-    final merged = mergeListings([...first, ...second]);
-    final matches = markMatches(merged, terms);
+    final (first, second, terms, sectors, excluded, preferences) = input;
+    final merged = mergeListings(
+      [...first, ...second].where((row) => !excluded.contains(row.key)),
+      acrossSources: preferences.merge,
+    );
+    final matches = markMatches(merged, terms, fuzzy: preferences.fuzzy);
     final venues = merged
         .where(
           (v) =>
               sectors.contains(v.sector) ||
-              (matches[v.id]?.isNotEmpty ?? false),
+              (matches[v.id]?.isNotEmpty ?? false) ||
+              (preferences.reviewGeneral &&
+                  sectors.intersection(Sector.foodRetail).isNotEmpty &&
+                  v.evidence.any(
+                    (row) => row.category.contains('food_and_beverage'),
+                  )),
         )
         .toList();
     venues.sort((a, b) => a.name.compareTo(b.name));

@@ -1,6 +1,6 @@
 # Overture Maps Places
 
-Overture Places release 2026-11-18.0, queried from the official public PMTiles archive. Data by Overture Maps Foundation and upstream contributors, including Meta and Foursquare where recorded on each place.
+Overture Places release 2026-11-18.0, packaged from the official GeoParquet release with PMTiles fallback. Data by Overture Maps Foundation and upstream contributors, including Meta and Foursquare where recorded on each place.
 
 - Attribution and licensing by dataset: https://docs.overturemaps.org/attribution/
 - Release metadata: https://stac.overturemaps.org/2026-11-18.0/places/place/collection.json

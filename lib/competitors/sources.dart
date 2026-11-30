@@ -17,6 +17,21 @@ const osmEndpoints = [
   'https://overpass-api.de/api/interpreter',
 ];
 
+const commercialAmenities = {
+  'restaurant',
+  'fast_food',
+  'cafe',
+  'pharmacy',
+  'food_court',
+  'ice_cream',
+  'bank',
+  'fuel',
+  'dentist',
+  'clinic',
+  'car_wash',
+  'veterinary',
+};
+
 class DataSource {
   DataSource({http.Client? client}) : client = client ?? http.Client();
   final http.Client client;
@@ -24,6 +39,7 @@ class DataSource {
   final catalog = <int, List<District>>{};
   final _boundaries = <String, List<Shape>>{};
   Future<Index>? _snapshot;
+  Future<({int zoom, Set<String> names})?>? _overture;
 
   Future<Map<String, dynamic>> _json(Uri uri, {int timeout = 18}) async {
     final response = await client
@@ -119,25 +135,33 @@ class DataSource {
   }
 
   Future<List<Shape>> boundary(District district) async {
-    if (_boundaries.containsKey(district.objectId)) {
-      return _boundaries[district.objectId]!;
-    }
     final oid = int.tryParse(district.objectId);
-    if (oid == null) throw const SourceFailure('لم يتوفر معرّف حدود الحي');
+    final hara = int.tryParse(district.code);
+    if (oid == null && (hara == null || hara <= 0)) {
+      throw const SourceFailure('لم يتوفر معرّف حدود الحي');
+    }
+    final filter = oid == null ? 'HARA_ID=$hara' : 'OBJECTID=$oid';
+    if (_boundaries.containsKey(filter)) return _boundaries[filter]!;
     final d = await _areas({
-      'where': 'OBJECTID=$oid',
+      'where': filter,
       'outFields': 'OBJECTID',
       'returnGeometry': 'true',
       'outSR': '4326',
       'f': 'geojson',
     });
-    final parts = _features(d)
+    final features = _features(d);
+    if (features.length > 1) {
+      throw const SourceFailure(
+        'يتكرر رمز الحي في المصدر. حدّد النطاق بالرسم أو الإحداثيات.',
+      );
+    }
+    final parts = features
         .map((f) => f['geometry'])
         .whereType<Map<String, dynamic>>()
         .expand(Shape.geoJson)
         .toList();
     if (parts.isEmpty) throw const SourceFailure('لا يوجد مضلع صالح لهذا الحي');
-    return _boundaries[district.objectId] = parts;
+    return _boundaries[filter] = parts;
   }
 
   Future<Index> snapshot() async {
@@ -170,43 +194,68 @@ class DataSource {
     );
   }
 
-  Future<Secondary> complete(
-    Box bounds,
-    void Function(int, int) progress,
-    bool Function() cancelled,
-  ) async {
-    final z = await tiles.zoom();
-    final planned = OvertureTiles.tilesFor(bounds, z);
-    if (planned.isEmpty) return const Secondary([], '', 0, 0, tooWide: true);
-    final records = <Listing>[];
-    var success = 0, missed = 0;
-    for (var i = 0; i < planned.length && !cancelled(); i++) {
-      progress(i, planned.length);
-      final (z, x, y) = planned[i];
-      try {
-        records.addAll(await tiles.read(z, x, y));
-        success++;
-      } catch (_) {
-        missed++;
-        if (missed == 2 && success == 0) {
-          missed += planned.length - i - 1;
-          break;
-        }
-      }
+  Future<({int zoom, Set<String> names})?> _overtureIndex() async {
+    try {
+      final json = jsonDecode(
+        await rootBundle.loadString('assets/overture/catalog.json'),
+      ) as Map<String, dynamic>;
+      if (json['release'] != overtureRelease) return null;
+      return (
+        zoom: json['zoom'] as int,
+        names: (json['tiles'] as List).cast<String>().toSet(),
+      );
+    } catch (_) {
+      return null;
     }
-    return Secondary(
-      records,
-      success > 0 ? overtureRelease : '',
-      success,
-      missed,
+  }
+
+  Future<List<(int, int, int)>> overturePlan(Box bounds) async {
+    final local = await (_overture ??= _overtureIndex());
+    return OvertureTiles.tilesFor(bounds, local?.zoom ?? await tiles.zoom());
+  }
+
+  Future<List<Listing>> overtureTile(int z, int x, int y) async {
+    final local = await (_overture ??= _overtureIndex());
+    if (local == null || local.zoom != z) return tiles.read(z, x, y);
+    final name = '$x-$y';
+    if (!local.names.contains(name)) return [];
+    final bytes = await rootBundle.load('assets/overture/$name.gz');
+    return compute(
+      _decodeOverture,
+      bytes.buffer.asUint8List(bytes.offsetInBytes, bytes.lengthInBytes),
     );
+  }
+
+  static List<Listing> _decodeOverture(Uint8List bytes) {
+    final rows = (jsonDecode(utf8.decode(gzip.decode(bytes))) as List)
+        .cast<List<dynamic>>();
+    return rows
+        .map(
+          (row) => OvertureTiles.listingFromProperties({
+            'id': row[0],
+            'names': row[3],
+            'basic_category': row[4],
+            'taxonomy': row[5],
+            'brand': row[6],
+            'addresses': row[7],
+            'confidence': row[8],
+            'operating_status': row[9],
+            'websites': row[10],
+            'contributors': row[11],
+          }, LatLng((row[1] as num).toDouble(), (row[2] as num).toDouble())),
+        )
+        .whereType<Listing>()
+        .toList();
   }
 
   Future<TileResult> scanTile(Box tile, int server) async {
     final query =
         '[out:json][timeout:12];('
         'nwr["shop"](${tile.query});'
-        'nwr["amenity"~"^(restaurant|fast_food|cafe|pharmacy|food_court|ice_cream)\$"](${tile.query});'
+        'nwr["amenity"~"^(restaurant|fast_food|cafe|pharmacy|food_court|ice_cream|bank|fuel|dentist|clinic|car_wash|veterinary)\$"](${tile.query});'
+        'nwr["office"~"^(accountant|company|estate_agent|insurance|lawyer|travel_agent)\$"](${tile.query});'
+        'nwr["craft"](${tile.query});'
+        'nwr["tourism"~"^(hotel|motel|guest_house)\$"](${tile.query});'
         ');out center 701;';
     final d = await _json(
       Uri.parse(osmEndpoints[server]).replace(queryParameters: {'data': query}),
@@ -221,6 +270,48 @@ class DataSource {
       stamp,
       elements.length >= 701,
     );
+  }
+
+  Future<int> buildingCount(District district) async {
+    final shapes = await boundary(district);
+    final area = Box.fromPoints(shapes.expand((s) => s.shell));
+    if (area.km2 > 80) throw const SourceFailure('نطاق عد المباني واسع جدًا.');
+    final unique = <String>{};
+    final pending = <(Box, int)>[(area, 0)];
+    var current = 0;
+    while (current < pending.length) {
+      final (box, depth) = pending[current++];
+      final query =
+          '[out:json][timeout:18];'
+          '(way["building"]["building"!="no"](${box.query});'
+          'relation["building"]["building"!="no"](${box.query}););out center 3001;';
+      final response = await _json(
+        Uri.parse(osmEndpoints.last).replace(queryParameters: {'data': query}),
+        timeout: 28,
+      );
+      final elements = (response['elements'] as List)
+          .cast<Map<String, dynamic>>();
+      if (elements.length >= 3001) {
+        if (depth >= 4 || pending.length >= 64) {
+          throw const SourceFailure('أعاد المصدر عددًا جزئيًا للمباني.');
+        }
+        pending.addAll(box.quadrants.map((part) => (part, depth + 1)));
+      } else {
+        for (final item in elements) {
+          final point = item['center'] as Map?;
+          final lat = number(point?['lat']), lon = number(point?['lon']);
+          if (lat != null &&
+              lon != null &&
+              shapes.any((s) => s.contains(LatLng(lat, lon)))) {
+            unique.add("${item['type']}/${item['id']}");
+          }
+        }
+      }
+      if (current < pending.length) {
+        await Future<void>.delayed(const Duration(milliseconds: 350));
+      }
+    }
+    return unique.length;
   }
 
   static Listing? osmListing(Map<String, dynamic> row, Provider provider) {
@@ -240,15 +331,13 @@ class DataSource {
         ? value(tags['disused:shop'])
         : value(tags['abandoned:shop']);
     final shop = rawShop.isNotEmpty ? rawShop : inferredShop;
+    final other = ['office', 'craft', 'tourism']
+        .where((key) => label(tags[key]) != null)
+        .map((key) => '$key:${tags[key]}')
+        .firstOrNull;
     if (shop.isEmpty &&
-        !{
-          'restaurant',
-          'fast_food',
-          'cafe',
-          'pharmacy',
-          'food_court',
-          'ice_cream',
-        }.contains(rawAmenity)) {
+        (rawAmenity.isEmpty || !commercialAmenities.contains(rawAmenity)) &&
+        other == null) {
       return null;
     }
     List<String> collect(Iterable<String> keys) => keys
@@ -283,7 +372,6 @@ class DataSource {
     final mapped = <String, List<String>>{
       'brand': brand,
       'address': [if (address.isNotEmpty) address],
-      'phone': collect(['contact:phone', 'phone', 'contact:mobile', 'mobile']),
       'website': collect(['website', 'contact:website', 'url']),
       'email': collect(['email', 'contact:email']),
       'social': collect([
@@ -313,27 +401,13 @@ class DataSource {
       point: LatLng(lat, lon),
       name: names.firstOrNull ?? brand.firstOrNull ?? '',
       aliases: [...names, ...brand],
-      category: shop.isNotEmpty ? 'shop:$shop' : rawAmenity,
+      category: shop.isNotEmpty ? 'shop:$shop' : (other ?? rawAmenity),
       fields: mapped,
       status: status,
       source: 'OpenStreetMap contributors',
       ref: 'https://www.openstreetmap.org/$type/$identifier',
     );
   }
-}
-
-class Secondary {
-  const Secondary(
-    this.rows,
-    this.stamp,
-    this.good,
-    this.failed, {
-    this.tooWide = false,
-  });
-  final List<Listing> rows;
-  final String stamp;
-  final int good, failed;
-  final bool tooWide;
 }
 
 class Index {

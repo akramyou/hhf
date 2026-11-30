@@ -27,6 +27,7 @@ enum Sector {
   cafe('المقاهي', ['مقهى', 'كافيه', 'coffee shop', 'cafe']),
   pharmacy('الصيدليات', ['صيدلية', 'pharmacy']),
   retail('متاجر أخرى', ['متجر', 'shop', 'retail']),
+  services('خدمات وأعمال', ['خدمات', 'business service', 'services']),
   other('نشاط يحتاج تصنيفًا', []);
 
   const Sector(this.label, this.aliases);
@@ -34,7 +35,7 @@ enum Sector {
   final List<String> aliases;
 
   static const foodRetail = {grocery, supermarket, bakery, specialty};
-  static Set<Sector> get all => values.toSet()..remove(other);
+  static Set<Sector> get all => values.toSet();
 
   static Sector classify(String value) {
     final text = normalize(value.replaceAll('_', ' '));
@@ -68,6 +69,11 @@ enum Sector {
       r'\b(butcher|greengrocer|fishmonger|fish market|wholesale food|specialty food|food products|health food|deli|dairy|frozen food|seafood market|produce|nut shop|spice shop)\b',
     ).hasMatch(text)) {
       return specialty;
+    }
+    if (RegExp(
+      r'\b(office|craft|clinic|dentist|hospital|car wash|car repair|fuel|gas station|hotel|bank|insurance|construction|salon|travel service|automotive|services?|gym|wellness)\b',
+    ).hasMatch(text)) {
+      return services;
     }
     return other;
   }
@@ -129,6 +135,10 @@ class Listing {
     if (byCategory != Sector.other) return byCategory;
     final byName = Sector.fromName(name);
     if (byName != Sector.other) return byName;
+    for (final category in fields['basic_category'] ?? const <String>[]) {
+      final basic = Sector.classify(category);
+      if (basic != Sector.other) return basic;
+    }
     return category.startsWith('shop:') || category.startsWith('retail:')
         ? Sector.retail
         : Sector.other;
@@ -201,6 +211,8 @@ class Venue {
         ...v.aliases,
         v.category.replaceFirst(RegExp(r'^(shop|retail):'), ''),
         ...?v.fields['brand'],
+        ...?v.fields['description'],
+        ...?v.fields['basic_category'],
       ],
     ),
     sector.label,
@@ -226,6 +238,7 @@ const fields = <String, String>{
   'rating': 'التقييم',
   'reviews': 'عدد المراجعات',
   'confidence': 'ثقة المصدر',
+  'basic_category': 'التصنيف العام في Overture',
 };
 
 String phoneKey(String phone) {
@@ -234,10 +247,15 @@ String phoneKey(String phone) {
   return digits.length > 9 ? digits.substring(digits.length - 9) : digits;
 }
 
-List<Venue> mergeListings(Iterable<Listing> listings) {
-  // The live version of an OSM ID supersedes the packaged version of that ID.
+List<Venue> mergeListings(
+  Iterable<Listing> listings, {
+  bool acrossSources = true,
+}) {
+  // Keep the live OSM record as primary and attach the local appearance.
   final bySourceId = <String, Listing>{};
+  final osmCopies = <String, Listing>{};
   for (final item in listings) {
+    if (item.provider == Provider.osmSnapshot) osmCopies[item.key] = item;
     if (bySourceId[item.key]?.provider == Provider.osmLive &&
         item.provider != Provider.osmLive) {
       continue;
@@ -284,9 +302,21 @@ List<Venue> mergeListings(Iterable<Listing> listings) {
       b.name,
       ...b.aliases,
     ].map(compact).where((x) => x.length >= 4).toSet();
-    if (left.intersection(right).isNotEmpty) return true;
-    return distance <= 30 &&
-        aPhones.intersection(bPhones).isNotEmpty &&
+    final aAddresses = (a.fields['address'] ?? const [])
+        .map(compact)
+        .where((v) => v.length >= 8)
+        .toSet();
+    final bAddresses = (b.fields['address'] ?? const [])
+        .map(compact)
+        .where((v) => v.length >= 8)
+        .toSet();
+    final sameAddress = aAddresses.intersection(bAddresses).isNotEmpty;
+    if (left.intersection(right).isNotEmpty &&
+        (distance <= 35 || sameAddress)) {
+      return true;
+    }
+    return distance <= 25 &&
+        (sameAddress || aPhones.intersection(bPhones).isNotEmpty) &&
         left.any((x) => right.any((y) => edits(x, y, 1) <= 1));
   }
 
@@ -307,12 +337,22 @@ List<Venue> mergeListings(Iterable<Listing> listings) {
               groups[i].any((g) => samePlace(g, item)),
         )
         .toList();
-    if (matches.length == 1) {
+    if (acrossSources && matches.length == 1) {
       groups[matches.single].add(item);
     } else {
       (cells[(lat, lon)] ??= []).add(groups.length);
       groups.add([item]);
     }
   }
-  return groups.map(Venue.new).toList();
+  return groups
+      .map(
+        (group) => Venue([
+          ...group,
+          for (final record in group)
+            if (record.provider == Provider.osmLive &&
+                osmCopies.containsKey(record.key))
+              osmCopies[record.key]!,
+        ]),
+      )
+      .toList();
 }

@@ -20,10 +20,14 @@ class Results extends StatefulWidget {
     super.key,
     required this.savingState,
     this.showGoogle = false,
+    this.onResume,
+    this.onRemove,
   });
   final Result result;
   final String savingState;
   final bool showGoogle;
+  final VoidCallback? onResume;
+  final Future<void> Function(Result, Venue)? onRemove;
   @override
   State<Results> createState() => _ResultsState();
 }
@@ -32,7 +36,9 @@ class _ResultsState extends State<Results> {
   int tab = 0;
   Sector? sector;
   Provider? provider;
-  bool showClosed = false, requirePhone = false;
+  bool showClosed = false, reviewOnly = false;
+  bool deleting = false;
+  late Result _result = widget.result;
   VenueSort order = VenueSort.name;
   final search = TextEditingController();
 
@@ -42,7 +48,7 @@ class _ResultsState extends State<Results> {
     super.dispose();
   }
 
-  Result get result => widget.result;
+  Result get result => _result;
   List<Venue> get visible {
     final term = SearchTerm(search.text);
     final matches = result.venues
@@ -51,7 +57,7 @@ class _ResultsState extends State<Results> {
               (showClosed || !v.closed) &&
               (sector == null || sector == v.sector) &&
               (provider == null || v.providers.contains(provider)) &&
-              (!requirePhone || v.values('phone').isNotEmpty) &&
+              (!reviewOnly || _needsReview(v)) &&
               (term.key.isEmpty || term.find(v.labels) != null),
         )
         .toList();
@@ -66,6 +72,46 @@ class _ResultsState extends State<Results> {
     return matches;
   }
 
+  bool _needsReview(Venue venue) =>
+      (venue.sector == Sector.retail || venue.sector == Sector.other) ||
+      (result.matches[venue.id]?.containsValue(MatchLevel.typo) ?? false) ||
+      venue.possibleClosure;
+
+  Future<void> _delete(Venue venue) async {
+    if (deleting) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialog) => AlertDialog(
+        title: const Text('حذف نتيجة'),
+        content: Text('حذف «${venue.name}» من هذه الدراسة؟'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialog, false),
+            child: const Text('رجوع'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialog, true),
+            child: const Text('حذف'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    setState(() => deleting = true);
+    try {
+      await widget.onRemove?.call(result, venue);
+      if (mounted) setState(() => _result = result.without(venue));
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('تعذّر حفظ حذف النتيجة.')));
+      }
+    } finally {
+      if (mounted) setState(() => deleting = false);
+    }
+  }
+
   Future<void> _export(bool jsonLines) async {
     final selected = visible;
     String cell(Object? input) {
@@ -77,7 +123,6 @@ class _ResultsState extends State<Results> {
     final metrics = [
       'brand',
       'address',
-      'phone',
       'website',
       'email',
       'social',
@@ -152,6 +197,23 @@ class _ResultsState extends State<Results> {
     appBar: AppBar(
       title: Text(result.scope.title),
       actions: [
+        if (widget.onResume != null)
+          IconButton(
+            tooltip: 'استئناف المربعات الناقصة',
+            icon: const Icon(Icons.refresh),
+            onPressed: deleting ? null : widget.onResume,
+          ),
+        IconButton(
+          tooltip: 'عرض موقع الدراسة في Google Maps',
+          icon: const Icon(Icons.open_in_new),
+          onPressed: () => showInGoogleMaps(
+            context,
+            query: '${result.scope.title}، السعودية',
+            point: result.scope.hara == null
+                ? (result.scope.point ?? result.scope.bounds.center)
+                : null,
+          ),
+        ),
         if (widget.showGoogle)
           IconButton(
             tooltip: 'بحث Google Maps',
@@ -247,10 +309,10 @@ class _ResultsState extends State<Results> {
             child: Row(
               children: [
                 FilterChip(
-                  label: const Text('له هاتف'),
-                  avatar: const Icon(Icons.phone_outlined, size: 16),
-                  selected: requirePhone,
-                  onSelected: (v) => setState(() => requirePhone = v),
+                  label: const Text('تحتاج مراجعة'),
+                  avatar: const Icon(Icons.fact_check_outlined, size: 16),
+                  selected: reviewOnly,
+                  onSelected: (v) => setState(() => reviewOnly = v),
                 ),
                 const SizedBox(width: 6),
                 FilterChip(
@@ -349,6 +411,8 @@ class _ResultsState extends State<Results> {
                         levels.isNotEmpty &&
                             levels.every((x) => x == MatchLevel.typo)
                         ? ' · مطابقة إملائية محتملة'
+                        : _needsReview(v)
+                        ? ' · تحتاج مراجعة'
                         : '';
                     return ListTile(
                       leading: CircleAvatar(
@@ -363,11 +427,32 @@ class _ResultsState extends State<Results> {
                         style: const TextStyle(fontWeight: FontWeight.w700),
                       ),
                       subtitle: Text(
-                        '${v.sector.label} · ${amount(v.providers.length)} مصدر$hint',
+                        '${v.sector.label} · ${amount(v.providers.length)} طريقة$hint',
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
                       ),
-                      trailing: const Icon(Icons.chevron_left),
+                      trailing: widget.onRemove == null
+                          ? const Icon(Icons.chevron_left)
+                          : PopupMenuButton<int>(
+                              tooltip: 'إجراءات النتيجة',
+                              onSelected: (action) {
+                                if (action == 0) {
+                                  showInGoogleMaps(context, point: v.point);
+                                } else {
+                                  _delete(v);
+                                }
+                              },
+                              itemBuilder: (_) => const [
+                                PopupMenuItem(
+                                  value: 0,
+                                  child: Text('عرض في Google Maps'),
+                                ),
+                                PopupMenuItem(
+                                  value: 1,
+                                  child: Text('حذف من الدراسة'),
+                                ),
+                              ],
+                            ),
                       onTap: () => _show(v),
                     );
                   },
@@ -376,6 +461,10 @@ class _ResultsState extends State<Results> {
       ],
     );
   }
+
+  void _coverageMap(Provider initial) => Navigator.of(context).push(
+    MaterialPageRoute<void>(builder: (_) => _CoverageMap(result, initial)),
+  );
 
   Widget _coverage() {
     final c = result.coverage;
@@ -440,6 +529,25 @@ class _ResultsState extends State<Results> {
                   '${c.liveStamp.isEmpty ? '' : '\nتاريخ المصدر الحي ${c.liveStamp.split('T').first}'}',
                 ),
               ),
+              if (c.notTried > 0)
+                Text('${amount(c.notTried)} دفعة لم تُجرّب بعد.'),
+              for (final source in Provider.values)
+                if (c.batches.any((b) => b.provider == source))
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: Text(source.label),
+                    subtitle: Text(
+                      '${amount(c.batches.where((b) => b.provider == source && b.state == BatchState.complete).length)} مكتملة · '
+                      '${amount(c.batches.where((b) => b.provider == source && b.state == BatchState.failed).length)} متعثرة · '
+                      '${amount(c.batches.where((b) => b.provider == source && b.state == BatchState.pending).length)} لم تُجرّب',
+                    ),
+                    trailing: source == Provider.osmSnapshot
+                        ? null
+                        : const Icon(Icons.map_outlined),
+                    onTap: source == Provider.osmSnapshot
+                        ? null
+                        : () => _coverageMap(source),
+                  ),
               for (final m in c.messages) Text('• $m'),
               const SizedBox(height: 5),
               const Text(
@@ -477,7 +585,7 @@ class _ResultsState extends State<Results> {
                           search.text = a.term;
                           sector = null;
                           provider = null;
-                          requirePhone = false;
+                          reviewOnly = false;
                           showClosed = true;
                           tab = 0;
                         }),
@@ -496,7 +604,16 @@ class VenueDetails extends StatelessWidget {
   final Result result;
   @override
   Widget build(BuildContext context) => Scaffold(
-    appBar: AppBar(title: const Text('بطاقة المنشأة')),
+    appBar: AppBar(
+      title: const Text('بطاقة المنشأة'),
+      actions: [
+        IconButton(
+          tooltip: 'عرض المنشأة في Google Maps',
+          icon: const Icon(Icons.open_in_new),
+          onPressed: () => showInGoogleMaps(context, point: venue.point),
+        ),
+      ],
+    ),
     body: SafeArea(
       top: false,
       child: ListView(
@@ -535,15 +652,15 @@ class VenueDetails extends StatelessWidget {
               children: [
                 const Heading('بيانات النشاط'),
                 for (final e in fields.entries)
-                  if (venue.values(e.key).isNotEmpty ||
-                      const {
-                        'address',
-                        'phone',
-                        'website',
-                        'hours',
-                        'rating',
-                        'reviews',
-                      }.contains(e.key))
+                  if (e.key != 'phone' &&
+                      (venue.values(e.key).isNotEmpty ||
+                          const {
+                            'address',
+                            'website',
+                            'hours',
+                            'rating',
+                            'reviews',
+                          }.contains(e.key)))
                     _field(e.key, e.value),
               ],
             ),
@@ -613,8 +730,7 @@ class VenueDetails extends StatelessWidget {
                     style: TextStyle(color: muted),
                   ),
                 for (final v in vals)
-                  if (const {'phone', 'website', 'email'}.contains(key) &&
-                      v.isNotEmpty)
+                  if (const {'website', 'email'}.contains(key) && v.isNotEmpty)
                     InkWell(
                       onTap: () {
                         final link = switch (key) {
@@ -640,4 +756,78 @@ class VenueDetails extends StatelessWidget {
       ),
     );
   }
+}
+
+class _CoverageMap extends StatefulWidget {
+  const _CoverageMap(this.result, this.initial);
+  final Result result;
+  final Provider initial;
+
+  @override
+  State<_CoverageMap> createState() => _CoverageMapState();
+}
+
+class _CoverageMapState extends State<_CoverageMap> {
+  late Provider provider = widget.initial;
+  static const colors = {
+    BatchState.complete: moss,
+    BatchState.failed: Color(0xffb43c36),
+    BatchState.pending: Color(0xff80663a),
+  };
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    appBar: AppBar(title: const Text('خريطة تغطية المسح')),
+    body: SafeArea(
+      child: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.all(12),
+            child: Column(
+              children: [
+                DropdownButtonFormField<Provider>(
+                  initialValue: provider,
+                  decoration: const InputDecoration(labelText: 'طريقة المسح'),
+                  items: [
+                    for (final item in {
+                      for (final batch in widget.result.coverage.batches)
+                        if (batch.box != null) batch.provider,
+                    })
+                      DropdownMenuItem(value: item, child: Text(item.label)),
+                  ],
+                  onChanged: (value) {
+                    if (value != null) setState(() => provider = value);
+                  },
+                ),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 12,
+                  children: [
+                    for (final (state, label) in [
+                      (BatchState.complete, 'مكتمل'),
+                      (BatchState.failed, 'متعثر'),
+                      (BatchState.pending, 'لم يُجرّب'),
+                    ])
+                      Text(label, style: TextStyle(color: colors[state])),
+                  ],
+                ),
+              ],
+            ),
+          ),
+          Expanded(
+            child: AreaMap(
+              scope: widget.result.scope,
+              coverage: [
+                for (final batch in widget.result.coverage.batches)
+                  if (batch.provider == provider &&
+                      batch.box != null &&
+                      colors.containsKey(batch.state))
+                    (box: batch.box!, color: colors[batch.state]!),
+              ],
+            ),
+          ),
+        ],
+      ),
+    ),
+  );
 }

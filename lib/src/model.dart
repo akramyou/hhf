@@ -57,7 +57,47 @@ class District {
       city = label(row['PLACE_NAME']),
       cityCode = id(row['PLACE_ID']),
       population = count(row['POPULATION']),
-      objectId = id(row['OBJECTID']);
+      objectId = id(row['OBJECTID']),
+      key = id(row['HARA_ID']),
+      regionKey = id(row['REGION']),
+      regionName = label(row['REGION_NAME_AR']),
+      areaKm2 = null,
+      housing = null;
+
+  District.fromDirectory(List<dynamic> row)
+    : key = value(row[0]),
+      code = id(row[1]),
+      name = value(row[2]),
+      city = label(row[3]),
+      governorate = label(row[4]) ?? 'غير مسند',
+      regionName = label(row[5]),
+      center = null,
+      centerCode = value(row[6]),
+      cityCode = value(row[7]),
+      governorateCode = value(row[8]),
+      regionKey = value(row[9]),
+      population = count(row[10]),
+      areaKm2 = number(row[11]),
+      housing = count(row[12]),
+      objectId = '';
+
+  String get context =>
+      [city, governorate, regionName].nonNulls.toSet().join(' · ');
+  String get mapQuery => [
+    name,
+    city,
+    governorate,
+    regionName,
+    'السعودية',
+  ].nonNulls.toSet().join('، ');
+  double? get density => population == null || areaKm2 == null || areaKm2! <= 0
+      ? null
+      : population! / areaKm2!;
+
+  final String key, regionKey;
+  final String? regionName;
+  final double? areaKm2;
+  final int? housing;
   final String code,
       name,
       governorate,

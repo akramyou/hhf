@@ -52,7 +52,7 @@ void main() {
     final result = OvertureTiles.decodePlaces(raw(3, layer), z, x, y).single;
     expect(result.name, 'مخبز تجريبي');
     expect(result.sector, Sector.bakery);
-    expect(result.fields['phone'], ['0111234567']);
+    expect(result.fields['phone'], isNull);
     expect(inSaudi(result.point), isTrue);
   });
 }

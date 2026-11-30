@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart'
     show LicenseEntryWithLineBreaks, LicenseRegistry;
@@ -16,6 +17,8 @@ import 'competitors/results.dart';
 import 'competitors/scan.dart';
 import 'competitors/sources.dart';
 import 'competitors/venue.dart';
+import 'src/area_directory.dart';
+import 'src/area_explorer.dart';
 import 'src/model.dart';
 import 'src/style.dart';
 
@@ -27,6 +30,7 @@ Future<void> main() async {
       ('Tajawal', 'assets/fonts/OFL.txt'),
       ('OpenStreetMap', 'assets/osm/NOTICE.md'),
       ('Overture Maps', 'assets/places/NOTICE.md'),
+      ('دليل الأحياء', 'assets/areas/NOTICE.md'),
     ]) {
       yield LicenseEntryWithLineBreaks([
         name,
@@ -65,11 +69,47 @@ class _Workspace extends StatefulWidget {
 class _WorkspaceState extends State<_Workspace> {
   late final data = widget.data ?? DataSource();
   late final history = widget.history ?? History();
+  late final directory = AreaDirectory.load();
+  final form = GlobalKey<_ScanFormState>();
+  final buildings = <String, int>{};
+  late Future<
+    List<({DateTime time, String name, int complete, int failed, int pending})>
+  >
+  pending;
+
+  Future<void> _loadBuildings() async {
+    try {
+      final counts = await history.loadBuildings();
+      if (mounted) setState(() => buildings.addAll(counts));
+    } catch (_) {
+      // The scan can still run when a local cache cannot be read.
+    }
+  }
+
+  void _useDistrict(District district) {
+    form.currentState?.useDistrict(district);
+    setState(() => page = 0);
+  }
+
+  Future<void> _countBuildings(District district) async {
+    final count = await data.buildingCount(district);
+    if (!mounted) return;
+    final updated = {...buildings, district.key: count};
+    await history.storeBuildings(updated);
+    if (mounted) setState(() => buildings[district.key] = count);
+  }
+
   StreamSubscription<NetworkStatus>? subscription;
   NetworkStatus? status;
   bool? service;
   bool probing = false;
   int page = 0;
+  bool explorerOpened = false;
+
+  void _selectPage(int index) => setState(() {
+    page = index;
+    if (index == 3) explorerOpened = true;
+  });
   late Future<List<({String path, String name, DateTime date, int count})>>
   saved;
 
@@ -77,6 +117,8 @@ class _WorkspaceState extends State<_Workspace> {
   void initState() {
     super.initState();
     saved = history.entries();
+    pending = history.unfinished();
+    unawaited(_loadBuildings());
     subscription = (widget.network ?? NetworkStatus.watch()).listen(
       (value) {
         if (mounted) {
@@ -119,25 +161,69 @@ class _WorkspaceState extends State<_Workspace> {
     ScanScope scope,
     List<SearchTerm> terms,
     Set<Sector> sectors,
-    bool live,
-    SearchMaps maps,
+    Set<Provider> providers,
+    bool showGoogle,
+    ScanPreferences preferences,
   ) async {
+    if (providers.isEmpty) {
+      await Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => GoogleSearches(scope, terms, sectors),
+        ),
+      );
+      return;
+    }
+    await _openRun(
+      ScanJob(scope, terms, sectors, providers, preferences: preferences),
+      showGoogle,
+    );
+  }
+
+  Future<void> _openRun(ScanJob job, [bool showGoogle = false]) async {
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
-        builder: (_) => maps == SearchMaps.google
-            ? GoogleSearches(scope, terms, sectors)
-            : _Run(
-                data: data,
-                history: history,
-                scope: scope,
-                terms: terms,
-                sectors: sectors,
-                live: live,
-                both: maps == SearchMaps.both,
-              ),
+        builder: (_) => _Run(
+          data: data,
+          history: history,
+          job: job,
+          showGoogle: showGoogle,
+        ),
       ),
     );
-    if (mounted) setState(() => saved = history.entries());
+    _refreshHistory();
+  }
+
+  void _refreshHistory() {
+    if (mounted) {
+      setState(() {
+        saved = history.entries();
+        pending = history.unfinished();
+      });
+    }
+  }
+
+  Future<void> _resume(DateTime time) async {
+    try {
+      final job = await history.loadJob(time);
+      if (mounted) await _openRun(job, true);
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('تعذّر استئناف الدراسة المحفوظة.')),
+        );
+      }
+    }
+  }
+
+  Future<void> _removeVenue(Result result, Venue venue) async {
+    try {
+      final job = await history.loadJob(result.time);
+      job.excluded.addAll(venue.evidence.map((entry) => entry.key));
+      await history.storeJob(job);
+    } on FileSystemException {
+      // Completed studies have no pending batch file.
+    }
+    await history.store(result.without(venue));
   }
 
   Future<void> _open(String path) async {
@@ -146,9 +232,14 @@ class _WorkspaceState extends State<_Workspace> {
       if (mounted) {
         await Navigator.of(context).push(
           MaterialPageRoute<void>(
-            builder: (_) => Results(result, savingState: 'محفوظ على الجهاز'),
+            builder: (_) => Results(
+              result,
+              savingState: 'محفوظ على الجهاز',
+              onRemove: (updated, venue) => _removeVenue(updated, venue),
+            ),
           ),
         );
+        _refreshHistory();
       }
     } catch (_) {
       if (mounted) {
@@ -191,7 +282,7 @@ class _WorkspaceState extends State<_Workspace> {
             status?.icon ?? Icons.network_check,
             color: status?.validated == true ? moss : muted,
           ),
-          onPressed: () => setState(() => page = 2),
+          onPressed: () => _selectPage(2),
         ),
       ],
     ),
@@ -200,21 +291,40 @@ class _WorkspaceState extends State<_Workspace> {
       child: IndexedStack(
         index: page,
         children: [
-          ScanForm(data: data, status: status, onRun: _start),
+          ScanForm(
+            key: form,
+            data: data,
+            directory: directory,
+            status: status,
+            onRun: _start,
+          ),
           _history(),
           _sources(),
+          if (explorerOpened)
+            AreaExplorer(
+              directory: directory,
+              onDistrict: _useDistrict,
+              buildings: buildings,
+              onCountBuildings: _countBuildings,
+            )
+          else
+            const SizedBox.shrink(),
         ],
       ),
     ),
     bottomNavigationBar: NavigationBar(
       selectedIndex: page,
-      onDestinationSelected: (v) => setState(() => page = v),
+      onDestinationSelected: _selectPage,
       destinations: const [
         NavigationDestination(icon: Icon(Icons.radar), label: 'مسح المنافسين'),
         NavigationDestination(icon: Icon(Icons.history), label: 'السجل'),
         NavigationDestination(
           icon: Icon(Icons.wifi_tethering),
           label: 'الاتصال',
+        ),
+        NavigationDestination(
+          icon: Icon(Icons.explore_outlined),
+          label: 'الأحياء',
         ),
       ],
     ),
@@ -232,6 +342,35 @@ class _WorkspaceState extends State<_Workspace> {
             subtitle: 'أعد فتح السجلات والخرائط وأعد تصديرها من الجهاز.',
           ),
           const SizedBox(height: 10),
+          FutureBuilder(
+            future: pending,
+            builder: (context, snapshot) {
+              final jobs = snapshot.data ?? [];
+              return Column(
+                children: [
+                  for (final job in jobs)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 8),
+                      child: Panel(
+                        padding: EdgeInsets.zero,
+                        child: ListTile(
+                          leading: const Icon(
+                            Icons.pending_actions,
+                            color: moss,
+                          ),
+                          title: Text(job.name),
+                          subtitle: Text(
+                            '${amount(job.complete)} مكتمل · ${amount(job.failed)} متعثر · ${amount(job.pending)} لم يُجرّب',
+                          ),
+                          trailing: const Icon(Icons.play_arrow),
+                          onTap: () => _resume(job.time),
+                        ),
+                      ),
+                    ),
+                ],
+              );
+            },
+          ),
           if (snapshot.connectionState == ConnectionState.waiting)
             const LinearProgressIndicator(),
           if (snapshot.hasError)
@@ -279,7 +418,7 @@ class _WorkspaceState extends State<_Workspace> {
                     ? 'الإنترنت متصل بحسب أندرويد'
                     : status!.available
                     ? 'الشبكة متاحة. لم يتحقق أندرويد من الإنترنت.'
-                    : 'يمكن استخدام لقطة OpenStreetMap المحلّية بالإحداثيات.',
+                    : 'استخدم الإحداثيات مع مصادر البيانات المرفقة بالهاتف.',
               ),
             ),
             const Divider(color: stroke),
@@ -336,7 +475,19 @@ class _WorkspaceState extends State<_Workspace> {
               contentPadding: EdgeInsets.zero,
               leading: Icon(Icons.layers_outlined, color: moss),
               title: Text('المرحلة الثانية · Overture Places'),
-              subtitle: Text('فهرس مستقل يُبحث عبر الإنترنت حسب حدود الدراسة.'),
+              subtitle: Text('لقطة GeoParquet مرفقة، تُقرأ بحسب حدود الدراسة.'),
+            ),
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: const Icon(Icons.science_outlined, color: moss),
+              title: const Text('معاينة أوضاع Google Maps'),
+              subtitle: const Text(
+                'اختبار عرض الأسماء والعناوين والتفاصيل ببيانات محلية',
+              ),
+              trailing: const Icon(Icons.chevron_left),
+              onTap: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(builder: (_) => const GoogleTrial()),
+              ),
             ),
             TextButton(
               onPressed: () =>
@@ -350,23 +501,26 @@ class _WorkspaceState extends State<_Workspace> {
   );
 }
 
-enum ScopeInput { district, point, draw }
+enum ScopeInput { district, branch, point, draw }
 
 class ScanForm extends StatefulWidget {
   const ScanForm({
     super.key,
     required this.data,
     required this.status,
+    required this.directory,
     required this.onRun,
   });
   final DataSource data;
   final NetworkStatus? status;
+  final Future<AreaDirectory> directory;
   final void Function(
     ScanScope,
     List<SearchTerm>,
     Set<Sector>,
+    Set<Provider>,
     bool,
-    SearchMaps,
+    ScanPreferences,
   )
   onRun;
   @override
@@ -375,31 +529,37 @@ class ScanForm extends StatefulWidget {
 
 class _ScanFormState extends State<ScanForm> {
   ScopeInput mode = ScopeInput.district;
-  SearchMaps maps = SearchMaps.open;
+  final providers = Provider.values.toSet();
+  bool showGoogle = false;
+  bool fuzzy = true, merge = true, reviewGeneral = true;
   ScanScope? drawn;
   District? district;
-  int? region;
-  String? city;
+  PrimeBranch? branch;
+  final radiusField = TextEditingController(text: '1000');
+
+  void useDistrict(District selected) {
+    setState(() {
+      district = selected;
+      mode = ScopeInput.district;
+      note = null;
+    });
+  }
+
   final words = TextEditingController(),
       latitude = TextEditingController(),
       longitude = TextEditingController();
   final sectors = {...Sector.foodRetail};
   String? note;
-  bool live = true, fullDistrict = false, busy = false;
-  double radius = 1200;
+  bool fullDistrict = false, busy = false;
 
   @override
   void dispose() {
     words.dispose();
     latitude.dispose();
     longitude.dispose();
+    radiusField.dispose();
     super.dispose();
   }
-
-  List<District> get districts => widget.data.catalog[region] ?? [];
-  List<District> get filtered => city == null
-      ? districts
-      : districts.where((x) => x.cityCode == city).toList();
 
   Future<T?> _pick<T>(String title, Map<T, String> options) =>
       showModalBottomSheet<T>(
@@ -409,26 +569,40 @@ class _ScanFormState extends State<ScanForm> {
         builder: (_) => Choices<T>(title, options),
       );
 
-  Future<void> _loadRegion(int code) async {
+  Future<void> _selectDistrict() async {
+    final result = await Navigator.of(context).push<District>(
+      MaterialPageRoute(
+        builder: (context) => Scaffold(
+          appBar: AppBar(title: const Text('دليل الأحياء')),
+          body: AreaExplorer(
+            directory: widget.directory,
+            buildings: const {},
+            rank: false,
+            onDistrict: (value) => Navigator.pop(context, value),
+          ),
+        ),
+      ),
+    );
+    if (result != null && mounted) useDistrict(result);
+  }
+
+  Future<void> _selectBranch() async {
+    final result = await Navigator.of(context).push<PrimeBranch>(
+      MaterialPageRoute(builder: (_) => BranchPicker(widget.directory)),
+    );
+    if (result == null || !mounted) return;
     setState(() {
-      busy = true;
-      note = null;
-      region = code;
-      city = null;
-      district = null;
+      branch = result;
+      latitude.text = result.point?.latitude.toString() ?? '';
+      longitude.text = result.point?.longitude.toString() ?? '';
     });
-    try {
-      await widget.data.districts(code);
-    } catch (_) {
-      if (mounted) {
-        setState(
-          () => note =
-              'تعذّر تنزيل قائمة الأحياء. افحص الاتصال أو استخدم الإحداثيات.',
-        );
-      }
-    } finally {
-      if (mounted) setState(() => busy = false);
-    }
+  }
+
+  LatLng? _inputPoint() {
+    final lat = number(latitude.text), lon = number(longitude.text);
+    if (lat == null || lon == null) return null;
+    final point = LatLng(lat, lon);
+    return inSaudi(point) ? point : null;
   }
 
   Future<void> _map() async {
@@ -442,7 +616,7 @@ class _ScanFormState extends State<ScanForm> {
     );
     if (point == null || !mounted) return;
     setState(() {
-      mode = ScopeInput.point;
+      if (mode != ScopeInput.branch) mode = ScopeInput.point;
       latitude.text = point.latitude.toStringAsFixed(6);
       longitude.text = point.longitude.toStringAsFixed(6);
     });
@@ -458,10 +632,17 @@ class _ScanFormState extends State<ScanForm> {
       );
       return;
     }
-    if (ts.isEmpty && selected.isEmpty) {
-      setState(() => note = 'اختر تصنيفًا أو اكتب عبارة بحث واحدة على الأقل.');
+    if (ts.isEmpty && selected.isEmpty) selected.addAll(Sector.all);
+    if (providers.isEmpty && !showGoogle) {
+      setState(() => note = 'اختر طريقة مسح واحدة على الأقل.');
       return;
     }
+    final selectedProviders = Set<Provider>.of(providers);
+    final preferences = ScanPreferences(
+      fuzzy: fuzzy,
+      merge: merge,
+      reviewGeneral: reviewGeneral,
+    );
     setState(() {
       busy = true;
       note = null;
@@ -472,19 +653,28 @@ class _ScanFormState extends State<ScanForm> {
         if (selectedArea == null) {
           throw const SourceFailure('ارسم النطاق أولًا.');
         }
-        widget.onRun(selectedArea, ts, selected, live, maps);
+        widget.onRun(
+          selectedArea,
+          ts,
+          selected,
+          selectedProviders,
+          showGoogle,
+          preferences,
+        );
         return;
       }
       var chosen = district;
       LatLng? point;
-      if (mode == ScopeInput.point) {
-        final lat = number(latitude.text), lon = number(longitude.text);
-        if (lat == null || lon == null || !inSaudi(LatLng(lat, lon))) {
+      if (mode == ScopeInput.point || mode == ScopeInput.branch) {
+        if (mode == ScopeInput.branch && branch == null) {
+          throw const SourceFailure('اختر فرعًا لبدء المسح.');
+        }
+        point = _inputPoint();
+        if (point == null) {
           throw const SourceFailure(
             'اكتب خط العرض والطول بالصيغة العشرية داخل نطاق السعودية.',
           );
         }
-        point = LatLng(lat, lon);
         if (fullDistrict) {
           final matches = await widget.data.districtsAt(point);
           if (!mounted) return;
@@ -500,18 +690,28 @@ class _ScanFormState extends State<ScanForm> {
                 });
           if (chosen == null) return;
         } else {
+          final radius = number(radiusField.text);
+          if (radius == null ||
+              !radius.isFinite ||
+              radius < 50 ||
+              radius > 10000) {
+            throw const SourceFailure('اختر نصف قطر من ٥٠ إلى ١٠٬٠٠٠ متر.');
+          }
           if (mounted) {
             widget.onRun(
               ScanScope(
-                title: 'محيط ${coordinate(point)}',
+                title: mode == ScopeInput.branch
+                    ? 'النخبة · ${branch!.title}'
+                    : 'محيط ${coordinate(point)}',
                 parts: [Shape.circle(point, radius)],
                 point: point,
                 radius: radius,
               ),
               ts,
               selected,
-              live,
-              maps,
+              selectedProviders,
+              showGoogle,
+              preferences,
             );
           }
           return;
@@ -531,8 +731,9 @@ class _ScanFormState extends State<ScanForm> {
           ),
           ts,
           selected,
-          live,
-          maps,
+          selectedProviders,
+          showGoogle,
+          preferences,
         );
       }
     } on SourceFailure catch (e) {
@@ -569,11 +770,6 @@ class _ScanFormState extends State<ScanForm> {
 
   @override
   Widget build(BuildContext context) {
-    final list = widget.data.catalog[region] ?? [];
-    final cities = {
-      for (final d in list)
-        if (d.city != null && d.cityCode.isNotEmpty) d.cityCode: d.city!,
-    };
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 5, 16, 24),
       children: [
@@ -625,102 +821,114 @@ class _ScanFormState extends State<ScanForm> {
           ),
         ),
         const SizedBox(height: 12),
-        DropdownButtonFormField<SearchMaps>(
-          initialValue: maps,
-          isExpanded: true,
-          decoration: const InputDecoration(
-            labelText: 'مصدر البحث',
-            prefixIcon: Icon(Icons.layers_outlined),
+        Panel(
+          padding: EdgeInsets.zero,
+          child: ExpansionTile(
+            leading: const Icon(Icons.layers_outlined, color: moss),
+            title: const Text('طرق المسح'),
+            subtitle: Text(
+              '${amount(providers.length)} محددة${showGoogle ? ' · تحقق Google Maps' : ''}',
+            ),
+            children: [
+              for (final (provider, icon, title, subtitle) in [
+                (
+                  Provider.overture,
+                  Icons.layers_outlined,
+                  'Overture',
+                  'بيانات GeoParquet مرفقة حسب نطاق الخريطة',
+                ),
+                (
+                  Provider.osmSnapshot,
+                  Icons.storage_outlined,
+                  'OpenStreetMap المحلي',
+                  'بيانات مرفقة تعمل دون شبكة',
+                ),
+                (
+                  Provider.osmLive,
+                  Icons.cloud_sync_outlined,
+                  'Overpass',
+                  'استعلام OpenStreetMap عبر الإنترنت',
+                ),
+              ])
+                CheckboxListTile(
+                  secondary: Icon(icon, color: moss),
+                  title: Text(title),
+                  subtitle: Text(subtitle),
+                  value: providers.contains(provider),
+                  onChanged: busy
+                      ? null
+                      : (enabled) => setState(() {
+                          if (enabled == true) {
+                            providers.add(provider);
+                          } else {
+                            providers.remove(provider);
+                          }
+                        }),
+                ),
+              SwitchListTile(
+                secondary: const Icon(Icons.open_in_new, color: moss),
+                title: const Text('التحقق في Google Maps'),
+                subtitle: const Text('فتح الخرائط للمراجعة المباشرة'),
+                value: showGoogle,
+                onChanged: busy
+                    ? null
+                    : (value) => setState(() => showGoogle = value),
+              ),
+            ],
           ),
-          items: SearchMaps.values
-              .map((m) => DropdownMenuItem(value: m, child: Text(m.label)))
-              .toList(),
-          onChanged: busy
-              ? null
-              : (v) {
-                  if (v != null) setState(() => maps = v);
-                },
         ),
         const SizedBox(height: 8),
-        if (maps != SearchMaps.open)
-          const Padding(
-            padding: EdgeInsets.only(bottom: 7),
-            child: Text(
-              'Google Maps يفتح العبارات في خرائط Google. الجمع والحفظ الآليان من المصادر المفتوحة.',
-            ),
-          ),
-        SegmentedButton<ScopeInput>(
-          showSelectedIcon: false,
-          segments: const [
-            ButtonSegment(
-              value: ScopeInput.district,
-              icon: Icon(Icons.map_outlined),
-              label: Text('حي كامل'),
-            ),
-            ButtonSegment(
-              value: ScopeInput.point,
-              icon: Icon(Icons.my_location),
-              label: Text('إحداثيات'),
-            ),
-            ButtonSegment(value: ScopeInput.draw, label: Text('ارسم نطاقًا')),
+        Text(
+          'اختيار موقع المسح',
+          style: Theme.of(context).textTheme.titleMedium,
+        ),
+        Wrap(
+          spacing: 6,
+          runSpacing: 4,
+          children: [
+            for (final option in [
+              (ScopeInput.district, Icons.map_outlined, 'حي كامل'),
+              (ScopeInput.point, Icons.my_location, 'إحداثيات'),
+              (ScopeInput.branch, Icons.storefront_outlined, 'فرع النخبة'),
+              (ScopeInput.draw, Icons.draw_outlined, 'ارسم نطاقًا'),
+            ])
+              ChoiceChip(
+                avatar: Icon(option.$2, size: 17),
+                label: Text(option.$3),
+                selected: mode == option.$1,
+                onSelected: busy
+                    ? null
+                    : (_) => setState(() {
+                        if (mode == ScopeInput.branch ||
+                            option.$1 == ScopeInput.branch) {
+                          final point = option.$1 == ScopeInput.branch
+                              ? branch?.point
+                              : null;
+                          latitude.text = point?.latitude.toString() ?? '';
+                          longitude.text = point?.longitude.toString() ?? '';
+                        }
+                        mode = option.$1;
+                        note = null;
+                      }),
+              ),
           ],
-          selected: {mode},
-          onSelectionChanged: busy
-              ? null
-              : (v) => setState(() {
-                  mode = v.single;
-                  note = null;
-                }),
         ),
         const SizedBox(height: 9),
         if (mode == ScopeInput.district) ...[
           _button(
-            Icons.pin_drop_outlined,
-            'المنطقة الإدارية',
-            regionNames[region],
-            busy
+            Icons.location_on_outlined,
+            'اختر حيًا من الدليل',
+            district == null
                 ? null
-                : () async {
-                    final code = await _pick('المنطقة الإدارية', regionNames);
-                    if (code != null && mounted) await _loadRegion(code);
-                  },
+                : '${district!.name} · ${district!.context}',
+            busy ? null : _selectDistrict,
           ),
-          if (cities.isNotEmpty)
-            _button(
-              Icons.location_city_outlined,
-              'المدينة · اختيارية',
-              cities[city],
-              busy
-                  ? null
-                  : () async {
-                      final selected = await _pick('المدينة', {
-                        ...cities,
-                        '': 'جميع المدن',
-                      });
-                      if (selected != null && mounted) {
-                        setState(() {
-                          city = selected.isEmpty ? null : selected;
-                          district = null;
-                        });
-                      }
-                    },
-            ),
-          if (list.isNotEmpty)
-            _button(
-              Icons.select_all_outlined,
-              'الحي',
-              district?.name,
-              busy
-                  ? null
-                  : () async {
-                      final selected = await _pick('الحي', {
-                        for (final d in filtered)
-                          d: '${d.name} · ${d.city ?? d.governorate} · ${d.code}',
-                      });
-                      if (selected != null && mounted) {
-                        setState(() => district = selected);
-                      }
-                    },
+          if (district != null)
+            TextButton.icon(
+              onPressed: () =>
+                  showInGoogleMaps(context, query: district!.mapQuery),
+              icon: const Icon(Icons.open_in_new),
+              label: const Text('عرض الحي في Google Maps'),
             ),
         ] else if (mode == ScopeInput.draw) ...[
           _button(
@@ -737,6 +945,15 @@ class _ScanFormState extends State<ScanForm> {
                   },
           ),
         ] else ...[
+          if (mode == ScopeInput.branch)
+            _button(
+              Icons.storefront_outlined,
+              'اختر فرع النخبة',
+              branch?.title,
+              busy ? null : _selectBranch,
+            ),
+          if (mode == ScopeInput.branch && branch?.verification != null)
+            Text(branch!.verification!, style: const TextStyle(color: muted)),
           Row(
             children: [
               Expanded(
@@ -779,15 +996,47 @@ class _ScanFormState extends State<ScanForm> {
             onChanged: busy ? null : (v) => setState(() => fullDistrict = v),
           ),
           if (!fullDistrict) ...[
-            Text('نصف قطر المسح · ${amount(radius.round())} م'),
-            Slider(
-              value: radius,
-              min: 400,
-              max: 4000,
-              divisions: 18,
-              onChanged: busy ? null : (v) => setState(() => radius = v),
+            TextField(
+              controller: radiusField,
+              keyboardType: const TextInputType.numberWithOptions(
+                decimal: true,
+              ),
+              decoration: const InputDecoration(
+                labelText: 'نصف قطر المسح بالمتر',
+                prefixIcon: Icon(Icons.radar_outlined),
+              ),
+            ),
+            const SizedBox(height: 6),
+            Wrap(
+              spacing: 6,
+              children: [
+                for (final value in [500, 1000, 1500, 3000])
+                  ActionChip(
+                    label: Text('${amount(value)} م'),
+                    onPressed: busy
+                        ? null
+                        : () => radiusField.text = value.toString(),
+                  ),
+              ],
             ),
           ],
+          TextButton.icon(
+            onPressed: () {
+              final point = _inputPoint(), selected = branch;
+              if (point != null ||
+                  (mode == ScopeInput.branch && selected != null)) {
+                showInGoogleMaps(
+                  context,
+                  point: point,
+                  query: selected?.mapQuery,
+                );
+              } else {
+                setState(() => note = 'حدد موقعًا لعرضه في Google Maps.');
+              }
+            },
+            icon: const Icon(Icons.open_in_new),
+            label: const Text('عرض الموقع في Google Maps'),
+          ),
         ],
         const SizedBox(height: 9),
         Panel(
@@ -844,17 +1093,33 @@ class _ScanFormState extends State<ScanForm> {
                 'افصل العبارات بفاصلة أو سطر. يُراجع البحث اختلاف المسافات والتهجئة.',
                 style: TextStyle(color: muted),
               ),
-              if (maps != SearchMaps.google)
-                SwitchListTile(
-                  contentPadding: EdgeInsets.zero,
-                  secondary: const Icon(Icons.cloud_sync_outlined, color: moss),
-                  title: const Text('المسح الحي مع إعادة المحاولة'),
-                  subtitle: const Text(
-                    'طبقة استكمال Overture تُفحص عبر الإنترنت بصورة مستقلة.',
-                  ),
-                  value: live,
-                  onChanged: busy ? null : (v) => setState(() => live = v),
-                ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 8),
+        Panel(
+          padding: EdgeInsets.zero,
+          child: ExpansionTile(
+            leading: const Icon(Icons.tune, color: moss),
+            title: const Text('خيارات المطابقة'),
+            children: [
+              SwitchListTile(
+                title: const Text('المطابقة الإملائية المرنة'),
+                value: fuzzy,
+                onChanged: busy ? null : (v) => setState(() => fuzzy = v),
+              ),
+              SwitchListTile(
+                title: const Text('دمج النشاط بين المصادر'),
+                value: merge,
+                onChanged: busy ? null : (v) => setState(() => merge = v),
+              ),
+              SwitchListTile(
+                title: const Text('إظهار الأنشطة الغذائية العامة للمراجعة'),
+                value: reviewGeneral,
+                onChanged: busy
+                    ? null
+                    : (v) => setState(() => reviewGeneral = v),
+              ),
             ],
           ),
         ),
@@ -933,18 +1198,14 @@ class _Run extends StatefulWidget {
   const _Run({
     required this.data,
     required this.history,
-    required this.scope,
-    required this.terms,
-    required this.sectors,
-    required this.live,
-    required this.both,
+    required this.job,
+    required this.showGoogle,
   });
   final DataSource data;
   final History history;
-  final ScanScope scope;
-  final List<SearchTerm> terms;
-  final Set<Sector> sectors;
-  final bool live, both;
+  final ScanJob job;
+  final bool showGoogle;
+
   @override
   State<_Run> createState() => _RunState();
 }
@@ -953,20 +1214,20 @@ class _RunState extends State<_Run> {
   String message = 'تهيئة مسح المنافسين…';
   String saved = '';
   int completed = 0, total = 0;
+  bool paused = false;
   late Future<Result> task;
+
   @override
   void initState() {
     super.initState();
     task = _start();
   }
 
-  Future<Result> _start() => Future(() async {
-    final result = await ScanEngine(widget.data).scan(
-      widget.scope,
-      widget.terms,
-      widget.sectors,
-      live: widget.live,
-      cancelled: () => !mounted,
+  Future<Result> _start() async {
+    final result = await ScanEngine(widget.data).resume(
+      widget.job,
+      checkpoint: widget.history.storeJob,
+      cancelled: () => paused || !mounted,
       progress: (m, i, n) {
         if (mounted) {
           setState(() {
@@ -977,52 +1238,91 @@ class _RunState extends State<_Run> {
         }
       },
     );
-    if (!mounted) return result;
     try {
       await widget.history.store(result);
-      saved = 'محفوظ على الجهاز';
+      if (widget.job.incomplete) {
+        saved = 'مسح جزئي · قابل للاستئناف من السجل';
+      } else {
+        await widget.history.removeJob(widget.job.time);
+        saved = 'محفوظ على الجهاز';
+      }
     } catch (_) {
-      saved = 'تعذر الحفظ المحلي، والتصدير متاح';
+      saved = 'حُفظت الدفعات. تعذر إنشاء العرض في السجل.';
     }
     return result;
-  });
+  }
+
   @override
   Widget build(BuildContext context) => FutureBuilder(
     future: task,
     builder: (context, state) {
       final data = state.data;
-      if (data != null) {
-        return Results(data, savingState: saved, showGoogle: widget.both);
+      if (state.connectionState == ConnectionState.done && data != null) {
+        return Results(
+          data,
+          savingState: saved,
+          showGoogle: widget.showGoogle,
+          onResume: widget.job.incomplete
+              ? () => setState(() {
+                  paused = false;
+                  task = _start();
+                })
+              : null,
+          onRemove: (updated, venue) async {
+            widget.job.excluded.addAll(venue.evidence.map((row) => row.key));
+            if (widget.job.incomplete) {
+              await widget.history.storeJob(widget.job);
+            }
+            await widget.history.store(updated.without(venue));
+          },
+        );
       }
-      return Scaffold(
-        appBar: AppBar(title: const Text('مسح المنافسين')),
-        body: Center(
-          child: Padding(
-            padding: const EdgeInsets.all(20),
-            child: Panel(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const Icon(Icons.radar_outlined, color: moss, size: 32),
-                  const SizedBox(height: 6),
-                  Heading(
-                    widget.scope.title,
-                    subtitle: state.hasError ? 'تعذر إكمال المسح' : message,
-                  ),
-                  if (total > 0)
-                    Text('${amount(completed)} من ${amount(total)} مناطق'),
-                  const SizedBox(height: 10),
-                  if (state.hasError)
-                    FilledButton(
-                      onPressed: () => setState(() => task = _start()),
-                      child: const Text('إعادة المحاولة'),
-                    )
-                  else
-                    LinearProgressIndicator(
-                      value: total == 0 ? null : completed / total,
+      return PopScope(
+        canPop: state.hasError,
+        child: Scaffold(
+          appBar: AppBar(title: const Text('مسح المنافسين')),
+          body: Center(
+            child: Padding(
+              padding: const EdgeInsets.all(20),
+              child: Panel(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Icon(Icons.radar_outlined, color: moss, size: 32),
+                    const SizedBox(height: 6),
+                    Heading(
+                      widget.job.scope.title,
+                      subtitle: state.hasError ? 'تعذر إكمال المسح' : message,
                     ),
-                ],
+                    if (total > 0)
+                      Text('${amount(completed)} من ${amount(total)} دفعة'),
+                    const SizedBox(height: 10),
+                    if (state.hasError)
+                      FilledButton(
+                        onPressed: () => setState(() {
+                          paused = false;
+                          task = _start();
+                        }),
+                        child: const Text('إعادة المحاولة'),
+                      )
+                    else ...[
+                      LinearProgressIndicator(
+                        value: total == 0 ? null : completed / total,
+                      ),
+                      const SizedBox(height: 8),
+                      OutlinedButton.icon(
+                        onPressed: paused
+                            ? null
+                            : () => setState(() => paused = true),
+                        icon: const Icon(Icons.pause),
+                        label: Text(
+                          paused ? 'حفظ الدفعة الحالية…' : 'حفظ وإيقاف مؤقت',
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
               ),
             ),
           ),

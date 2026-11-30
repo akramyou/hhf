@@ -37,24 +37,18 @@ class SampleSources extends DataSource {
   ]);
 
   @override
-  Future<Secondary> complete(
-    Box bounds,
-    void Function(int, int) progress,
-    bool Function() cancelled,
-  ) async => Secondary(
-    [
-      place(
-        'o2',
-        Provider.overture,
-        'التميمي',
-        const LatLng(24.751, 46.58),
-        phone: '0110000000',
-      ),
-    ],
-    'secondary',
-    1,
-    0,
-  );
+  Future<List<(int, int, int)>> overturePlan(Box bounds) async => [(14, 1, 1)];
+
+  @override
+  Future<List<Listing>> overtureTile(int z, int x, int y) async => [
+    place(
+      'o2',
+      Provider.overture,
+      'التميمي',
+      const LatLng(24.751, 46.58),
+      phone: '0110000000',
+    ),
+  ];
 
   @override
   Future<TileResult> scanTile(Box tile, int server) async {
@@ -73,6 +67,30 @@ class SampleSources extends DataSource {
       'live',
       false,
     );
+  }
+}
+
+class RetrySources extends SampleSources {
+  final calls = <int>[];
+  bool online = false;
+
+  @override
+  Future<List<(int, int, int)>> overturePlan(Box bounds) async => [
+    for (var index = 1; index <= 4; index++) (14, index, 1),
+  ];
+
+  @override
+  Future<List<Listing>> overtureTile(int z, int x, int y) async {
+    calls.add(x);
+    if (!online && x > 1) throw const SourceFailure('network interrupted');
+    return [
+      place(
+        'o$x',
+        Provider.overture,
+        'نشاط $x',
+        LatLng(origin.latitude + x * .0001, origin.longitude),
+      ),
+    ];
   }
 }
 
@@ -146,13 +164,10 @@ void main() {
         ),
       ]);
       expect(rows, hasLength(2));
-      expect(rows.singleWhere((v) => v.providers.length == 2).values('phone'), [
+      expect(rows.singleWhere((v) => v.providers.length == 3).values('phone'), [
         '0110000000',
       ]);
-      expect(
-        rows.expand((v) => v.providers),
-        isNot(contains(Provider.osmSnapshot)),
-      );
+      expect(rows.expand((v) => v.providers), contains(Provider.osmSnapshot));
     },
   );
 
@@ -179,4 +194,42 @@ void main() {
     expect(decoded.audit.map((a) => a.total), [1, 1, 1, 0]);
     expect(decoded.audit.first.typo, 1);
   });
+
+  test(
+    'resume preserves finished data and retries only failed or pending batches',
+    () async {
+      final data = RetrySources();
+      final job = ScanJob(
+        ScanScope(
+          title: 'نطاق',
+          parts: [Shape.circle(origin, 500)],
+          point: origin,
+          radius: 500,
+        ),
+        [],
+        Sector.all,
+        {Provider.overture},
+      );
+      Map<String, dynamic>? saved;
+      final first = await ScanEngine(data).resume(
+        job,
+        cancelled: () => false,
+        progress: (_, _, _) {},
+        checkpoint: (job) async => saved = job.toJson(),
+      );
+      expect(first.venues, hasLength(1));
+      expect(first.coverage.overtureFailed, 2);
+      expect(first.coverage.notTried, 1);
+      final restored = ScanJob.fromJson(saved!);
+      data.online = true;
+      data.calls.clear();
+      final second = await ScanEngine(data)
+          .resume(restored, cancelled: () => false, progress: (_, _, _) {});
+      expect(data.calls, [2, 3, 4]);
+      expect(second.venues, hasLength(4));
+      expect(second.time, first.time);
+      expect(restored.incomplete, isFalse);
+      expect(data.hosts, isEmpty);
+    },
+  );
 }

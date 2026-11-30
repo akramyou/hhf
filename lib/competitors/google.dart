@@ -7,13 +7,95 @@ import 'matching.dart';
 import 'scan.dart';
 import 'venue.dart';
 
-enum SearchMaps {
-  open('OpenStreetMap وOverture'),
-  google('Google Maps'),
-  both('كلاهما');
+enum GoogleTrialMode {
+  address('الأسماء والعناوين'),
+  details('العناوين والتفاصيل'),
+  fast('العرض السريع');
 
-  const SearchMaps(this.label);
+  const GoogleTrialMode(this.label);
   final String label;
+
+  Map<String, String> project(Map<String, String> record) => {
+    for (final field in [
+      'الاسم',
+      'العنوان',
+      if (this != address) ...['التصنيف', 'الوصف'],
+      if (this == details) ...['ساعات العمل', 'الموقع الإلكتروني'],
+    ])
+      field: ?record[field],
+  };
+}
+
+class GoogleTrial extends StatefulWidget {
+  const GoogleTrial({super.key});
+
+  @override
+  State<GoogleTrial> createState() => _GoogleTrialState();
+}
+
+class _GoogleTrialState extends State<GoogleTrial> {
+  final modes = {GoogleTrialMode.address};
+  static const fixture = {
+    'الاسم': 'متجر للتجربة',
+    'العنوان': 'شارع تجريبي، حي تجريبي',
+    'التصنيف': 'بقالة',
+    'الوصف': 'نموذج لبطاقة نشاط',
+    'ساعات العمل': 'السبت ٩ ص – ٩ م',
+    'الموقع الإلكتروني': 'example.org',
+  };
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    appBar: AppBar(title: const Text('معاينة أوضاع Google Maps')),
+    body: SafeArea(
+      child: ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          const Heading(
+            'اختبار عرض الحقول',
+            subtitle: 'بيانات محلية افتراضية لمقارنة الأوضاع. لا تُضاف إلى نتائج المسح.',
+          ),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 6,
+            children: [
+              for (final mode in GoogleTrialMode.values)
+                FilterChip(
+                  label: Text(mode.label),
+                  selected: modes.contains(mode),
+                  onSelected: (v) => setState(() {
+                    if (v) {
+                      modes.add(mode);
+                    } else {
+                      modes.remove(mode);
+                    }
+                  }),
+                ),
+            ],
+          ),
+          for (final mode in modes)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 5),
+              child: Panel(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Heading(mode.label),
+                    for (final item in mode.project(fixture).entries)
+                      ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        title: Text(item.value),
+                        subtitle: Text(item.key),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+        ],
+      ),
+    ),
+  );
 }
 
 class GoogleSearches extends StatefulWidget {

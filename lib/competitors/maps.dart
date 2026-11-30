@@ -17,6 +17,7 @@ IconData sectorIcon(Sector s) => switch (s) {
   Sector.cafe => Icons.coffee_outlined,
   Sector.pharmacy => Icons.local_pharmacy_outlined,
   Sector.retail => Icons.storefront_outlined,
+  Sector.services => Icons.handyman_outlined,
   Sector.other => Icons.help_outline,
 };
 
@@ -24,6 +25,37 @@ Future<void> openLink(String raw) async {
   final url = Uri.tryParse(raw);
   if (url != null && {'https', 'http', 'tel', 'mailto'}.contains(url.scheme)) {
     await launchUrl(url, mode: LaunchMode.externalApplication);
+  }
+}
+
+Uri googleMapUri({String? query, LatLng? point}) {
+  final search = point == null
+      ? query?.trim()
+      : '${point.latitude},${point.longitude}';
+  return Uri.https('www.google.com', '/maps/search/', {
+    'api': '1',
+    'query': search == null || search.isEmpty ? 'السعودية' : search,
+  });
+}
+
+Future<void> showInGoogleMaps(
+  BuildContext context, {
+  String? query,
+  LatLng? point,
+}) async {
+  try {
+    if (await launchUrl(
+      googleMapUri(query: query, point: point),
+      mode: LaunchMode.externalApplication,
+    )) {
+      return;
+    }
+  } catch (_) {
+    // Tell the user if the device has no handler for the link.
+  }
+  if (context.mounted) {
+    ScaffoldMessenger.of(context)
+        .showSnackBar(const SnackBar(content: Text('تعذر فتح Google Maps.')));
   }
 }
 
@@ -36,6 +68,7 @@ class AreaMap extends StatelessWidget {
     this.onVenue,
     this.onTap,
     this.vertices = const [],
+    this.coverage = const [],
   });
   final ScanScope? scope;
   final List<Venue> venues;
@@ -43,6 +76,7 @@ class AreaMap extends StatelessWidget {
   final void Function(Venue)? onVenue;
   final void Function(LatLng)? onTap;
   final List<LatLng> vertices;
+  final List<({Box box, Color color})> coverage;
   @override
   Widget build(BuildContext context) {
     final points = scope?.parts.expand((part) => part.shell).toList() ?? [];
@@ -78,6 +112,23 @@ class AreaMap extends StatelessWidget {
           maxNativeZoom: 19,
           panBuffer: 0,
         ),
+        if (coverage.isNotEmpty)
+          PolygonLayer(
+            polygons: [
+              for (final cell in coverage)
+                Polygon(
+                  points: [
+                    LatLng(cell.box.s, cell.box.w),
+                    LatLng(cell.box.n, cell.box.w),
+                    LatLng(cell.box.n, cell.box.e),
+                    LatLng(cell.box.s, cell.box.e),
+                  ],
+                  color: cell.color.withValues(alpha: .24),
+                  borderColor: cell.color,
+                  borderStrokeWidth: 2,
+                ),
+            ],
+          ),
         if (scope != null)
           PolygonLayer(
             polygons: [
